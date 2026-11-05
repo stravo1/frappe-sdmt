@@ -509,8 +509,11 @@ class TestDB(IntegrationTestCase):
 			with self.subTest(query=query):
 				frappe.db.sql(query)
 
+		# postgres rejects the server-bound placeholder in the comment, which aborts the transaction
+		frappe.db.savepoint("placeholder_in_comment")
 		with self.assertRaises(frappe.db.ProgrammingError):
 			frappe.db.sql("select 1 -- %s", ("\n; select 2 --",))
+		frappe.db.rollback(save_point="placeholder_in_comment")
 
 		self.assertEqual(frappe.db.sql("select %s", ("a; b",)), (("a; b",),))
 
