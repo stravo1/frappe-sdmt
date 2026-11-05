@@ -1,0 +1,140 @@
+import json
+import os
+from unittest import skipUnless
+
+import psycopg
+
+import frappe
+from frappe.cell import is_multitenant
+from frappe.database.postgres.database import modify_query
+from frappe.tests import IntegrationTestCase
+
+
+def get_other_site_of_cell() -> tuple[str, str] | None:
+	"""Another site of the current cell, and its tenant."""
+	sites_path = frappe.local.sites_path
+	for site in sorted(os.listdir(sites_path)):
+		config_path = os.path.join(sites_path, site, "site_config.json")
+		if site == frappe.local.site or not os.path.isfile(config_path):
+			continue
+		with open(config_path) as config_file:
+			config = json.load(config_file)
+		if config.get("cell") == frappe.conf.cell:
+			return site, config["tenant"]
+	return None
+
+
+def connect_to_cell(tenant: str | None) -> psycopg.Connection:
+	conf = frappe.conf
+	connection = psycopg.connect(
+		dbname=conf.db_name,
+		user=conf.db_user,
+		password=conf.db_password,
+		host=conf.db_host,
+		port=conf.db_port,
+		autocommit=True,
+	)
+	if tenant:
+		connection.execute("SELECT set_config('frappe.tenant', %s, false)", (tenant,))
+	return connection
+
+
+@skipUnless(is_multitenant(), "needs a site in a cell")
+class TestCellIsolation(IntegrationTestCase):
+	"""Sites in one cell share tables, and row-level security keeps their rows apart."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		other = get_other_site_of_cell()
+		if not other:
+			raise cls.failureException("the cell needs a second site for these tests")
+		cls.other_site, cls.other_tenant = other
+		cls.other = connect_to_cell(cls.other_tenant)
+
+	@classmethod
+	def tearDownClass(cls):
+		cls.other.close()
+		super().tearDownClass()
+
+	def insert_other_todo(self, name: str) -> str:
+		self.other.execute(
+			"""INSERT INTO "tabToDo" (name, description, status, priority, creation, modified)
+			VALUES (%s, 'other site secret', 'Open', 'Medium', now(), now())""",
+			(name,),
+		)
+		self.addCleanup(self.other.execute, 'DELETE FROM "tabToDo" WHERE name = %s', (name,))
+		# a fresh snapshot, so that only row-level security can hide the committed row
+		frappe.db.commit()
+		return name
+
+	def test_rows_of_another_site_are_hidden(self):
+		name = self.insert_other_todo(f"other-{frappe.generate_hash(length=8)}")
+		self.assertEqual(
+			self.other.execute('SELECT count(*) FROM "tabToDo" WHERE name = %s', (name,)).fetchone()[0], 1
+		)
+
+		todo = frappe.qb.DocType("ToDo")
+		self.assertFalse(frappe.db.exists("ToDo", name))
+		self.assertIsNone(frappe.db.get_value("ToDo", name, "description"))
+		self.assertNotIn(name, frappe.get_all("ToDo", pluck="name"))
+		self.assertNotIn(name, frappe.get_list("ToDo", pluck="name", ignore_permissions=True))
+		self.assertFalse(frappe.qb.from_(todo).select(todo.name).where(todo.name == name).run())
+		self.assertFalse(frappe.db.sql("select name from `tabToDo` where name = %s", name))
+		self.assertFalse(frappe.db.sql("select name from `tabToDo` where description = 'other site secret'"))
+		self.assertRaises(frappe.DoesNotExistError, frappe.get_doc, "ToDo", name)
+
+	def test_another_site_cannot_change_this_sites_rows(self):
+		todo = frappe.get_doc(doctype="ToDo", description="this site's row").insert()
+		frappe.db.commit()
+		self.addCleanup(lambda: frappe.delete_doc("ToDo", todo.name, force=True) or frappe.db.commit())
+
+		updated = self.other.execute(
+			"""UPDATE "tabToDo" SET description = 'changed by other site' WHERE name = %s""", (todo.name,)
+		)
+		deleted = self.other.execute('DELETE FROM "tabToDo" WHERE name = %s', (todo.name,))
+		self.assertEqual((updated.rowcount, deleted.rowcount), (0, 0))
+		self.assertEqual(frappe.db.get_value("ToDo", todo.name, "description"), "this site's row")
+
+		with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+			self.other.execute(
+				"""INSERT INTO "tabToDo" (name, description, tenant) VALUES ('forged', 'x', %s)""",
+				(frappe.conf.tenant,),
+			)
+
+	def test_the_same_name_is_allowed_in_each_site(self):
+		name = self.insert_other_todo(f"shared-{frappe.generate_hash(length=8)}")
+		frappe.get_doc(doctype="ToDo", name=name, description="this site's copy").db_insert()
+
+		self.assertEqual(frappe.db.get_value("ToDo", name, "description"), "this site's copy")
+
+	def test_a_query_without_a_site_fails(self):
+		with connect_to_cell(tenant=None) as connection:
+			with self.assertRaises(psycopg.errors.UndefinedObject):
+				connection.execute('SELECT name FROM "tabToDo" LIMIT 1')
+			with self.assertRaises(psycopg.errors.UndefinedObject):
+				connection.execute("""INSERT INTO "tabToDo" (name, description) VALUES ('no-site', 'x')""")
+
+	def test_truncate_empties_only_this_site(self):
+		name = self.insert_other_todo(f"kept-{frappe.generate_hash(length=8)}")
+
+		frappe.db.truncate("ToDo")
+
+		self.assertEqual(frappe.db.count("ToDo"), 0)
+		self.assertEqual(
+			self.other.execute('SELECT count(*) FROM "tabToDo" WHERE name = %s', (name,)).fetchone()[0], 1
+		)
+
+	def test_cache_keys_start_with_the_site_name(self):
+		self.assertTrue(frappe.cache.make_key("anything").startswith(f"{frappe.local.site}|".encode()))
+
+	def test_tenant_column_is_hidden_from_frappe(self):
+		self.assertNotIn("tenant", frappe.db.get_table_columns("ToDo"))
+		self.assertNotIn("tenant", frappe.get_doc(doctype="ToDo", description="x").insert().as_dict())
+
+	def test_conflict_targets_get_the_tenant_column(self):
+		self.assertEqual(
+			modify_query('insert into "tabSeries" (name) values (%s) on conflict (name) do nothing'),
+			'insert into "tabSeries" (name) values (%s) on conflict ("tenant", name) do nothing',
+		)
+		self.assertEqual(modify_query("select 'on conflict (name)'"), "select 'on conflict (name)'")
