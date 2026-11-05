@@ -122,8 +122,17 @@ class TestHooks(IntegrationTestCase):
 		from frappe.utils.fixtures import export_fixtures
 
 		app = "frappe"
-		if os.path.isdir(frappe.get_app_path(app, "fixtures")):
-			shutil.rmtree(frappe.get_app_path(app, "fixtures"))
+		fixtures_path = frappe.get_app_path(app, "fixtures")
+		if os.path.isdir(fixtures_path):
+			shutil.rmtree(fixtures_path)
+
+		# exported fixtures left in the app folder are imported by every site installed later
+		self.addCleanup(shutil.rmtree, fixtures_path, ignore_errors=True)
+		self.addCleanup(frappe.local.request_cache.pop, frappe._load_app_hooks, None)
+		for name in ("fixtures", "fixture_auto_order"):
+			patcher = patch.object(hooks, name, create=True)
+			patcher.start()
+			self.addCleanup(patcher.stop)
 
 		# use any set of core doctypes for test purposes
 		hooks.fixtures = [
