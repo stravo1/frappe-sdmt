@@ -97,7 +97,8 @@ def get_using_clause(column: DbColumn, column_type: str) -> str:
 
 
 # the column in a unique violation's DETAIL, e.g. `Key (bill_no)=(INV-1) is duplicated.`
-DUPLICATE_KEY_PATTERN = re.compile(r"Key \((.+?)\)=")
+# In a cell the key starts with the tenant column: `Key (tenant, bill_no)=(...)`.
+DUPLICATE_KEY_PATTERN = re.compile(r"Key \((?:tenant, )?(.+?)\)=")
 
 
 class PostgresTable(DBTable):

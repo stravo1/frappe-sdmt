@@ -11,7 +11,9 @@ from pypika.terms import AggregateFunction, ArithmeticExpression, Star, Term, Va
 import frappe
 from frappe import _
 from frappe.boot import get_additional_filters_from_hooks
+from frappe.cell import is_multitenant
 from frappe.database.operator_map import NESTED_SET_OPERATORS, OPERATOR_MAP, func_is
+from frappe.database.postgres.tenancy import TENANT_COLUMN
 from frappe.database.utils import (
 	DefaultOrderBy,
 	FilterValue,
@@ -1339,10 +1341,22 @@ class Engine:
 		parsed_group_by_fields = self._validate_group_by(group_by)
 		if self.is_postgres and self._is_main_table_pk_group_by(parsed_group_by_fields):
 			parsed_group_by_fields += self._joined_link_table_pks()
+		if self.is_postgres and is_multitenant():
+			parsed_group_by_fields += self._tenant_fields_for_grouped_names(parsed_group_by_fields)
 		self._grouped_queries = {
 			f.get_sql() if hasattr(f, "get_sql") else str(f) for f in parsed_group_by_fields
 		}
 		self.query = self.query.groupby(*parsed_group_by_fields)
+
+	def _tenant_fields_for_grouped_names(self, parsed_fields: list) -> list[Field]:
+		"""In a cell a primary key is (tenant, name). Grouping by name alone no longer covers it, and
+		postgres then rejects the table's other selected columns. Within one site the tenant has one
+		value, so grouping by it too does not change the result."""
+		return [
+			Field(TENANT_COLUMN, table=field.table or self.table)
+			for field in parsed_fields
+			if isinstance(field, Field) and field.name == "name"
+		]
 
 	def _is_main_table_pk_group_by(self, parsed_fields: list) -> bool:
 		"""Group by on just the parent primary key — the dedup form list views send

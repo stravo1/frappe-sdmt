@@ -441,8 +441,9 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 
 	def truncate(self, doctype: str):
 		if is_multitenant():
-			# TRUNCATE skips row-level security and would empty the table for every site in the cell
-			return self.sql(f'DELETE FROM "{get_table_name(doctype)}"')
+			# TRUNCATE skips row-level security and would empty the table for every site in the cell.
+			# sql_ddl keeps truncate's commit before the statement, which callers rely on.
+			return self.sql_ddl(f'DELETE FROM "{get_table_name(doctype)}"')
 		return super().truncate(doctype)
 
 	def set_execution_timeout(self, seconds: float):
@@ -1113,8 +1114,11 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		"""Stream rows into the table with COPY -- far faster than multi-row INSERT. Falls back to
 		the parameterized INSERT path when `ignore_duplicates` is set (COPY has no ON CONFLICT).
 		Runs in the current transaction; the caller commits."""
-		if ignore_duplicates:
-			return super().bulk_insert(doctype, fields, values, ignore_duplicates=True, chunk_size=chunk_size)
+		# postgres refuses COPY FROM into a table with row-level security, as every table in a cell has
+		if ignore_duplicates or is_multitenant():
+			return super().bulk_insert(
+				doctype, fields, values, ignore_duplicates=ignore_duplicates, chunk_size=chunk_size
+			)
 
 		table_name = get_table_name(doctype)
 		copy_sql = sql.SQL("COPY {}.{} ({}) FROM STDIN").format(
