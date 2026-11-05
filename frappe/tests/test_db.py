@@ -871,6 +871,22 @@ class TestDB(IntegrationTestCase):
 		self.assertEqual(frappe.db.sql("select 'abc' NOT REGEXP 'z'")[0][0], True)
 		self.assertEqual(frappe.db.sql("select 'A REGEXP B'")[0][0], "A REGEXP B")
 
+	@run_only_if(db_type_is.POSTGRES)
+	def test_modify_query_quotes_compared_numbers_only(self):
+		from frappe.database.postgres.database import modify_query
+
+		self.assertEqual("select 1 where idx = '3'", modify_query("select 1 where idx = 3"))
+
+		# a number inside a quoted token or a comment is data, not a comparison
+		self.assertEqual("select 'a=1'", modify_query("select 'a=1'"))
+		self.assertEqual('select "col>=2"', modify_query('select "col>=2"'))
+		self.assertEqual("select 1 -- a=1", modify_query("select 1 -- a=1"))
+		self.assertEqual("select $$a=1$$", modify_query("select $$a=1$$"))
+		self.assertEqual(r"select E'x\\'') OR 1=1 -- '", modify_query(r"select E'x\\'') OR 1=1 -- '"))
+
+		self.assertEqual(frappe.db.sql("select 'a=1'")[0][0], "a=1")
+		self.assertEqual(frappe.db.sql(r"select E'x\\'') OR 1=1 -- '")[0][0], "x\\') OR 1=1 -- ")
+
 	@run_only_if(db_type_is.SQLITE)
 	def test_modify_query_transpiles_mariadb_sql_to_sqlite(self):
 		from frappe.database.sqlite.database import modify_query

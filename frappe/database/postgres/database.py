@@ -121,15 +121,12 @@ PLACEHOLDER_PATTERN = re.compile(
 
 LOCATE_SUB_PATTERN = re.compile(r"locate\(([^,]+),([^)]+)(\)?)\)", flags=re.IGNORECASE)
 LOCATE_QUERY_PATTERN = re.compile(r"locate\(", flags=re.IGNORECASE)
-PG_TRANSFORM_PATTERN = re.compile(r"([=><]+)\s*([+-]?\d+)(\.0)?(?![a-zA-Z\.\d])")
 FROM_TAB_PATTERN = re.compile(r"from tab([\w-]*)", flags=re.IGNORECASE)
-# MySQL's REGEXP / NOT REGEXP -> postgres `~*` / `!~*` (case-insensitive, matching MySQL's default
-# collation). The `skip` branch swallows every token whose contents are data rather than code, so
-# the operator is only rewritten where it really is an operator: `SELECT 'a REGEXP b'` keeps its
+# The `skip` branch of a rewrite pattern swallows every token whose contents are data rather than
+# code, so the rewrite only touches real SQL: `SELECT 'a REGEXP b'` and `SELECT 'a=1'` keep their
 # text, and a doctype named "My Regexp Rules" keeps its table name (backticks are rewritten to
 # double quotes before this runs, so every frappe identifier arrives quoted).
-REGEXP_PATTERN = re.compile(
-	r"""
+SKIP_DATA_TOKEN_REGEX = r"""
 	  (?P<skip>
 	      (?<!\w)[eE]'(?:[^'\\]|''|\\.)*'    # escape string: a \' does not end it
 	    | '(?:[^']|'')*'                     # string literal (only '' escapes a quote)
@@ -138,8 +135,16 @@ REGEXP_PATTERN = re.compile(
 	    | --[^\n]*                           # line comment
 	    | /\*.*?\*/                          # block comment
 	  )
-	| \s(?P<negated>NOT\s+)?REGEXP\s
-	""",
+"""
+# an int compared with =, < or >, quoted so postgres casts it to the column's type
+PG_TRANSFORM_PATTERN = re.compile(
+	SKIP_DATA_TOKEN_REGEX + r"| (?P<operator>[=><]+)\s*(?P<number>[+-]?\d+)(\.0)?(?![a-zA-Z\.\d])",
+	flags=re.DOTALL | re.VERBOSE,
+)
+# MySQL's REGEXP / NOT REGEXP -> postgres `~*` / `!~*` (case-insensitive, matching MySQL's default
+# collation).
+REGEXP_PATTERN = re.compile(
+	SKIP_DATA_TOKEN_REGEX + r"| \s(?P<negated>NOT\s+)?REGEXP\s",
 	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
 # A string continued on a new line keeps its type.
@@ -169,6 +174,12 @@ NONSTANDARD_SQL_TOKEN_PATTERN = re.compile(
 	flags=re.DOTALL | re.VERBOSE,
 )
 COMMENT_DELIMITER_PATTERN = re.compile(r"/\*|\*/")
+
+
+def _quote_compared_number(match: re.Match) -> str:
+	if (skipped := match.group("skip")) is not None:
+		return skipped
+	return f"{match.group('operator')} '{match.group('number')}'"
 
 
 def _replace_regexp_operator(match: re.Match) -> str:
@@ -1092,7 +1103,7 @@ def modify_query(query):
 	# >>> re.sub(r"([=><]+)\s*([+-]?\d+)(\.0)?(?![a-zA-Z\.\d])", r"\1 '\2'", query)
 	# 	"c='abcd' , a >= '45', b = '-45', c = '40', d= '4500', e=3500.53, f=40psdfsd, g= '9092094312', h=12.00023
 
-	return PG_TRANSFORM_PATTERN.sub(r"\1 '\2'", query)
+	return PG_TRANSFORM_PATTERN.sub(_quote_compared_number, query)
 
 
 def check_single_statement(query: str, standard_strings: bool) -> None:
