@@ -779,14 +779,17 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		serve the ordering and unrestricted lookups callers are checking for.
 		``Constraint_name`` is set when a primary key or unique constraint owns the index.
 		"""
-		# in a cell a unique index on a field is (tenant, field), so the field is the second key
-		tenant_first = unique and is_multitenant()
-		key_position = 1 if tenant_first else 0
-		tenant_condition = (
-			f"AND i.indkey[0] = (SELECT attnum FROM pg_attribute WHERE attrelid = tc.oid AND attname = '{TENANT_COLUMN}')"
-			if tenant_first
-			else ""
-		)
+		key_condition = "i.indnkeyatts = 1 AND a.attnum = i.indkey[0]"
+		if unique and is_multitenant():
+			# in a cell a unique index on a field ends up as (tenant, field). Until the table is
+			# brought into that shape, at the end of the same create or alter, it is still (field).
+			tenant_attnum = (
+				f"(SELECT attnum FROM pg_attribute WHERE attrelid = tc.oid AND attname = '{TENANT_COLUMN}')"
+			)
+			key_condition = (
+				f"(({key_condition}) OR "
+				f"(i.indnkeyatts = 2 AND a.attnum = i.indkey[1] AND i.indkey[0] = {tenant_attnum}))"
+			)
 		result = self.sql(
 			f"""
 			SELECT ic.relname AS "Key_name", c.conname AS "Constraint_name"
@@ -795,15 +798,14 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			JOIN pg_class ic ON ic.oid = i.indexrelid
 			JOIN pg_am am ON am.oid = ic.relam
 			JOIN pg_namespace n ON n.oid = tc.relnamespace
-			JOIN pg_attribute a ON a.attrelid = tc.oid AND a.attnum = i.indkey[{key_position}]
+			JOIN pg_attribute a ON a.attrelid = tc.oid
 			LEFT JOIN pg_constraint c
 				ON c.conindid = i.indexrelid AND c.conrelid = i.indrelid AND c.contype IN ('p', 'u')
 			WHERE tc.relname = %(table_name)s
 				AND n.nspname = %(schema)s
 				AND a.attname = %(fieldname)s
 				AND i.indisunique = {"true" if unique else "false"}
-				AND i.indnkeyatts = {key_position + 1}
-				{tenant_condition}
+				AND {key_condition}
 				AND i.indisvalid
 				AND i.indisready
 				AND i.indislive
@@ -964,6 +966,13 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		# Only plain btree indexes count: a partial, covering or non-btree index cannot be the
 		# framework-managed search index, so reporting it here would both suppress creating the
 		# real one and mark a hand-made index as framework-owned and droppable.
+		leading_key = "i.indkey[0]"
+		if is_multitenant():
+			# in a cell keys start with the tenant column, so the field's key comes after it
+			leading_key = (
+				"(CASE WHEN i.indnkeyatts > 1 AND i.indkey[0] = (SELECT attnum FROM pg_attribute "
+				f"WHERE attrelid = tc.oid AND attname = '{TENANT_COLUMN}') THEN i.indkey[1] ELSE i.indkey[0] END)"
+			)
 		return self.sql(
 			"""
 			SELECT a.column_name AS name,
@@ -990,7 +999,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 				JOIN pg_class ic ON ic.oid = i.indexrelid
 				JOIN pg_am am ON am.oid = ic.relam
 				JOIN pg_namespace n ON n.oid = tc.relnamespace
-				JOIN pg_attribute att ON att.attrelid = tc.oid AND att.attnum = i.indkey[0]
+				JOIN pg_attribute att ON att.attrelid = tc.oid AND att.attnum = LEADING_KEY
 				WHERE tc.relname = %(table_name)s AND n.nspname = %(schema)s
 					AND am.amname = 'btree'
 					AND i.indpred IS NULL
@@ -999,7 +1008,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			WHERE a.table_name = %(table_name)s
 				AND a.table_schema = %(schema)s
 			GROUP BY a.column_name, a.data_type, a.column_default, a.character_maximum_length, a.is_nullable, a.numeric_precision, a.numeric_scale, a.datetime_precision, a.is_generated;
-		""",
+		""".replace("LEADING_KEY", leading_key),
 			{"table_name": table_name, "schema": self.db_schema},
 			as_dict=1,
 		)

@@ -18,7 +18,9 @@ import frappe
 import frappe.permissions
 import frappe.share
 from frappe import _
+from frappe.cell import is_multitenant
 from frappe.core.doctype.server_script.server_script_utils import get_server_script_map
+from frappe.database.postgres.tenancy import TENANT_COLUMN
 from frappe.database.utils import (
 	DefaultOrderBy,
 	FallBackDateTimeStr,
@@ -455,9 +457,14 @@ from {tables}
 		selected columns of 1:1 joined link tables are not functionally dependent
 		on the parent primary key for postgres; grouping additionally by each link
 		table's primary key covers them without changing partitions."""
-		if not (self.link_tables and frappe.db.db_type == "postgres" and self._is_dedup_group_by()):
+		if not (frappe.db.db_type == "postgres" and self._is_dedup_group_by()):
 			return self.group_by
-		return ", ".join([self.group_by, *(f"{link.table_alias}.`name`" for link in self.link_tables)])
+		columns = [self.group_by, *(f"{link.table_alias}.`name`" for link in self.link_tables)]
+		if is_multitenant():
+			# in a cell a primary key is (tenant, name), so each grouped name needs its tenant too
+			tables = [f"`tab{self.doctype}`", *(link.table_alias for link in self.link_tables)]
+			columns += [f"{table}.`{TENANT_COLUMN}`" for table in tables]
+		return ", ".join(columns)
 
 	def prepare_select_args(self, args):
 		order_field = ORDER_BY_PATTERN.sub("", args.order_by)

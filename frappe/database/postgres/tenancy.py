@@ -30,6 +30,8 @@ class TenantTable:
 		self.enable_row_level_security()
 
 	def add_tenant_column(self):
+		if self.has_tenant_column:
+			return
 		# separate steps: ADD COLUMN would evaluate the default once, for existing rows, with no site set
 		frappe.db.sql(f"ALTER TABLE {self.quoted_name} ADD COLUMN IF NOT EXISTS {TENANT_COLUMN} varchar(140)")
 		frappe.db.sql(
@@ -70,6 +72,17 @@ class TenantTable:
 				f'CREATE POLICY "{POLICY_NAME}" ON {self.quoted_name} '
 				f"USING ({POLICY_CONDITION}) WITH CHECK ({POLICY_CONDITION})"
 			)
+
+	@property
+	def has_tenant_column(self) -> bool:
+		"""The column with its default and NOT NULL, so that a sync with nothing to change runs no DDL."""
+		return bool(
+			frappe.db.sql(
+				"""SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+				WHERE a.attrelid = to_regclass(%s) AND a.attname = %s AND a.attnotnull""",
+				(self.quoted_name, TENANT_COLUMN),
+			)
+		)
 
 	@property
 	def has_forced_row_level_security(self) -> bool:

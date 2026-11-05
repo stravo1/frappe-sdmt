@@ -344,7 +344,7 @@ class PostgresTable(DBTable):
 				frappe.throw(str(e))
 			elif frappe.db.is_duplicate_entry(e):
 				duplicate_key = DUPLICATE_KEY_PATTERN.search(e.diag.message_detail or "")
-				fieldname = duplicate_key.group(1) if duplicate_key else e.diag.constraint_name
+				fieldname = duplicate_key.group(1) if duplicate_key else self.get_unique_fieldname(e)
 				frappe.throw(
 					_(
 						"{0} field cannot be set as unique in {1}, as there are non-unique existing values"
@@ -361,6 +361,14 @@ class PostgresTable(DBTable):
 				raise e
 
 		self.ensure_tenant_shape()
+
+	def get_unique_fieldname(self, error) -> str:
+		"""The field of the unique index that failed. Postgres leaves the key out of the error detail
+		when row-level security is on, as it is in a cell, so map the index name back to its field."""
+		for col in self.add_unique:
+			if get_unique_index_name(self.table_name, col.fieldname) == error.diag.constraint_name:
+				return col.fieldname
+		return error.diag.constraint_name
 
 	def ensure_tenant_shape(self):
 		from frappe.cell import is_multitenant
