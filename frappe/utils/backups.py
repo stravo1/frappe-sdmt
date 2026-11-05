@@ -83,6 +83,9 @@ class BackupGenerator:
 		old_backup_metadata=False,
 		rollback_callback=None,
 	):
+		from frappe.cell import assert_not_multitenant
+
+		assert_not_multitenant("take a database backup")
 		global _verbose
 		self.compress_files = compress_files or compress
 		self.db_socket = db_socket

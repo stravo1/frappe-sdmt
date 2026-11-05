@@ -42,11 +42,17 @@ def _get_site_config(sites_path: str, site_path: str) -> _dict[str, Any]:
 		site_config = os.path.join(site_path, "site_config.json")
 		if os.path.exists(site_config):
 			try:
-				config.update(get_file_json(site_config))
+				site_values = get_file_json(site_config)
 			except Exception as error:
 				click.secho(f"{frappe.local.site}/site_config.json is invalid", fg="red")
 				print(error)
 				raise
+			if cell := site_values.get("cell"):
+				from frappe.cell import Cell
+
+				# the cell holds the database settings that all of its sites share
+				config.update(Cell(cell, sites_path).get_config())
+			config.update(site_values)
 		elif frappe.local.site and not frappe.local.flags.new_site:
 			error_msg = f"{frappe.local.site} does not exist."
 			if common_config.developer_mode:

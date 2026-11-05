@@ -60,7 +60,9 @@ class RedisWrapper(redis.Redis):
 
 			key = f"user:{user}:{key}"
 
-		return f"{frappe.local.conf.get('db_name')}|{key}".encode()
+		# the sites of a cell share one database, so their keys start with the site name
+		prefix = frappe.local.site if frappe.local.conf.get("cell") else frappe.local.conf.get("db_name")
+		return f"{prefix}|{key}".encode()
 
 	def set_value(self, key, val, user=None, expires_in_sec=None, shared=False) -> int:
 		"""Sets cache value.

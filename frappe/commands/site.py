@@ -71,6 +71,7 @@ from frappe.utils.bench_helper import CliCtxObj
 	help="Create user and database in mariadb/postgres; only bootstrap if false",
 )
 @click.option("--db-user", help="Database user if you already have one")
+@click.option("--cell", help="Add the site to this cell's shared Postgres database (see new-cell)")
 def new_site(
 	site,
 	db_root_username=None,
@@ -91,6 +92,7 @@ def new_site(
 	db_user=None,
 	set_default=False,
 	setup_db=True,
+	cell=None,
 ):
 	"Create a new site"
 	from frappe.installer import _new_site
@@ -148,6 +150,7 @@ def new_site(
 			setup_db=setup_db,
 			rollback_callback=rollback_callback,
 			mariadb_user_host_login_scope=mariadb_user_host_login_scope,
+			cell=cell,
 		)
 
 		if set_default:
@@ -160,6 +163,26 @@ def new_site(
 		):
 			rollback_callback.run()
 		sys.exit(1)
+
+
+@click.command("new-cell")
+@click.argument("cell")
+@click.option("--db-name", required=True, help="Name of the new Postgres database, also its owner role")
+@click.option("--db-password", required=True, help="Password for the owner role")
+@click.option("--db-host", help="Database host")
+@click.option("--db-port", type=int, help="Database port")
+@click.option("--db-root-username", required=True, help="Postgres superuser that creates the database")
+@click.option("--db-root-password", default="", help="Password of the Postgres superuser")
+def new_cell(
+	cell, db_name, db_password, db_host=None, db_port=None, db_root_username=None, db_root_password=""
+):
+	"Create a cell: one Postgres database that many sites share"
+	from frappe.cell import Cell
+
+	Cell(cell, sites_path=".").create(
+		db_name, db_password, db_root_username, db_root_password, db_host=db_host, db_port=db_port
+	)
+	click.secho(f"Cell {cell} created. Add sites with: bench new-site <site> --cell {cell}", fg="green")
 
 
 @click.command("restore")
@@ -1796,6 +1819,7 @@ def sync_desktop_icons(context: CliCtxObj):
 
 
 commands = [
+	new_cell,
 	add_system_manager,
 	add_user_for_sites,
 	add_db_index,

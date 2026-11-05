@@ -148,6 +148,7 @@ class PostgresTable(DBTable):
 		)
 
 		self.create_indexes()
+		self.ensure_tenant_shape()
 		frappe.db.commit()
 
 	def create_indexes(self):
@@ -357,6 +358,15 @@ class PostgresTable(DBTable):
 				)
 			else:
 				raise e
+
+		self.ensure_tenant_shape()
+
+	def ensure_tenant_shape(self):
+		from frappe.cell import is_multitenant
+		from frappe.database.postgres.tenancy import TenantTable
+
+		if is_multitenant():
+			TenantTable(self.table_name).ensure()
 
 	def alter_primary_key(self) -> str | None:
 		# If there are no values in table allow migrating to UUID from varchar

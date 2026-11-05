@@ -58,6 +58,7 @@ def _new_site(
 	setup_db=True,
 	rollback_callback=None,
 	mariadb_user_host_login_scope=None,
+	cell=None,
 ):
 	"""Install a new Frappe site"""
 
@@ -84,24 +85,27 @@ def _new_site(
 		rollback_callback.add(lambda: shutil.rmtree(frappe.get_site_path()))
 
 	with filelock("bench_new_site", timeout=1):
-		install_db(
-			root_login=db_root_username,
-			root_password=db_root_password,
-			db_name=db_name,
-			admin_password=admin_password,
-			verbose=verbose,
-			source_sql=source_sql,
-			force=force,
-			db_password=db_password,
-			db_type=db_type,
-			db_socket=db_socket,
-			db_host=db_host,
-			db_port=db_port,
-			db_user=db_user,
-			setup=setup_db,
-			rollback_callback=rollback_callback,
-			mariadb_user_host_login_scope=mariadb_user_host_login_scope,
-		)
+		if cell:
+			install_cell_site(cell, admin_password=admin_password)
+		else:
+			install_db(
+				root_login=db_root_username,
+				root_password=db_root_password,
+				db_name=db_name,
+				admin_password=admin_password,
+				verbose=verbose,
+				source_sql=source_sql,
+				force=force,
+				db_password=db_password,
+				db_type=db_type,
+				db_socket=db_socket,
+				db_host=db_host,
+				db_port=db_port,
+				db_user=db_user,
+				setup=setup_db,
+				rollback_callback=rollback_callback,
+				mariadb_user_host_login_scope=mariadb_user_host_login_scope,
+			)
 
 		apps_to_install = ["frappe"] + (frappe.conf.get("install_apps") or []) + (list(install_apps or []))
 
@@ -184,6 +188,20 @@ def install_db(
 	frappe.db.create_sequence_table()
 
 	frappe.flags.in_install_db = False
+
+
+def install_cell_site(cell: str, admin_password=None):
+	"""Add the current site to a cell. The cell already has the database and the core tables."""
+	from frappe.cell import Cell, register_site
+
+	Cell(cell).get_config()
+	make_site_config(site_config={"cell": cell, "tenant": frappe.generate_hash(length=16)})
+	site, sites_path = frappe.local.site, frappe.local.sites_path
+	frappe.destroy()
+	frappe.init(site, sites_path=sites_path)
+	frappe.connect()
+	frappe.conf.admin_password = admin_password or frappe.conf.admin_password
+	register_site(site)
 
 
 def find_org(org_repo: str) -> tuple[str, str]:

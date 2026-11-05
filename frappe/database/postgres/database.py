@@ -12,8 +12,10 @@ from psycopg.types.numeric import FloatLoader
 from psycopg.types.string import TextLoader
 
 import frappe
+from frappe.cell import is_multitenant
 from frappe.database.database import CREATE_OR_DROP, DDL_QUERY_TYPES, Database
 from frappe.database.postgres.schema import PostgresTable
+from frappe.database.postgres.tenancy import TENANT_COLUMN, TENANT_SETTING
 from frappe.database.utils import EmptyQueryValues, convert_backtick_identifiers, get_query_type
 from frappe.utils import cstr, get_table_name
 
@@ -141,6 +143,26 @@ PG_TRANSFORM_PATTERN = re.compile(
 	SKIP_DATA_TOKEN_REGEX + r"| (?P<operator>[=><]+)\s*(?P<number>[+-]?\d+)(\.0)?(?![a-zA-Z\.\d])",
 	flags=re.DOTALL | re.VERBOSE,
 )
+# tables from framework_postgres.sql, which every site of a cell has from the start
+CORE_TABLES = frozenset(
+	(
+		"tabDocField",
+		"tabDocPerm",
+		"tabDocType Action",
+		"tabDocType Link",
+		"tabDocType",
+		"tabSeries",
+		"tabSessions",
+		"tabSingles",
+		"tabFile",
+		"tabDefaultValue",
+	)
+)
+# in a cell every unique key starts with the tenant column, so a conflict target must too
+ON_CONFLICT_PATTERN = re.compile(
+	SKIP_DATA_TOKEN_REGEX + r"| (?P<conflict>\bON\s+CONFLICT\s*\()",
+	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
+)
 # MySQL's REGEXP / NOT REGEXP -> postgres `~*` / `!~*` (case-insensitive, matching MySQL's default
 # collation).
 REGEXP_PATTERN = re.compile(
@@ -174,6 +196,12 @@ NONSTANDARD_SQL_TOKEN_PATTERN = re.compile(
 	flags=re.DOTALL | re.VERBOSE,
 )
 COMMENT_DELIMITER_PATTERN = re.compile(r"/\*|\*/")
+
+
+def _prefix_conflict_target(match: re.Match) -> str:
+	if (skipped := match.group("skip")) is not None:
+		return skipped
+	return f'{match.group("conflict")}"{TENANT_COLUMN}", '
 
 
 def _quote_compared_number(match: re.Match) -> str:
@@ -392,6 +420,9 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 				"SET search_path TO {}; SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
 			).format(sql.Identifier(self.db_schema))
 		)
+		if tenant := frappe.conf.get("tenant"):
+			# row-level security policies of a cell read this for the whole session
+			conn.execute("SELECT set_config(%s, %s, false)", (TENANT_SETTING, tenant))
 		# on its own: sent together, the settings would join the transaction and its rollback
 		if not self.autocommit:
 			conn.execute("START TRANSACTION")
@@ -405,6 +436,12 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 				self._conn.rollback()
 		finally:
 			super().close()
+
+	def truncate(self, doctype: str):
+		if is_multitenant():
+			# TRUNCATE skips row-level security and would empty the table for every site in the cell
+			return self.sql(f'DELETE FROM "{get_table_name(doctype)}"')
+		return super().truncate(doctype)
 
 	def set_execution_timeout(self, seconds: float):
 		# Postgres expects milliseconds as input
@@ -482,6 +519,9 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 
 	def get_tables(self, cached=True):
 		"""Return list of tables."""
+		if is_multitenant():
+			return self.get_site_tables()
+
 		cache_key = f"db_tables::{self.db_schema}"
 		to_query = not cached
 
@@ -504,6 +544,26 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			frappe.client_cache.set_value(cache_key, tables)
 
 		return tables
+
+	def get_site_tables(self) -> list[str]:
+		"""Tables of the DocTypes that this site has. Another site of the cell may have made more.
+
+		Not cached: inserting a DocType row changes the result without any DDL.
+		"""
+		return self.sql(
+			"""select t.table_name
+			from information_schema.tables t
+			where t.table_catalog = %(catalog)s
+				and t.table_type = 'BASE TABLE'
+				and t.table_schema = %(schema)s
+				and (
+					t.table_name not like 'tab%%'
+					or t.table_name in %(core_tables)s
+					or exists (select 1 from "tabDocType" d where 'tab' || d.name = t.table_name)
+				)""",
+			{"catalog": self.cur_db_name, "schema": self.db_schema, "core_tables": tuple(CORE_TABLES)},
+			pluck=True,
+		)
 
 	def clear_db_table_cache(self, query_type: str):
 		"""Postgres DDL is transactional, so drop the schema caches on a rollback that follows DDL."""
@@ -535,6 +595,9 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			)
 			.run(pluck=True)
 		)
+		if is_multitenant():
+			# the cell owns the tenant column; documents and queries never set or read it
+			columns = [column for column in columns if column != TENANT_COLUMN]
 
 		frappe.client_cache.set_value(key, columns)
 
@@ -713,6 +776,14 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		serve the ordering and unrestricted lookups callers are checking for.
 		``Constraint_name`` is set when a primary key or unique constraint owns the index.
 		"""
+		# in a cell a unique index on a field is (tenant, field), so the field is the second key
+		tenant_first = unique and is_multitenant()
+		key_position = 1 if tenant_first else 0
+		tenant_condition = (
+			f"AND i.indkey[0] = (SELECT attnum FROM pg_attribute WHERE attrelid = tc.oid AND attname = '{TENANT_COLUMN}')"
+			if tenant_first
+			else ""
+		)
 		result = self.sql(
 			f"""
 			SELECT ic.relname AS "Key_name", c.conname AS "Constraint_name"
@@ -721,14 +792,15 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			JOIN pg_class ic ON ic.oid = i.indexrelid
 			JOIN pg_am am ON am.oid = ic.relam
 			JOIN pg_namespace n ON n.oid = tc.relnamespace
-			JOIN pg_attribute a ON a.attrelid = tc.oid AND a.attnum = i.indkey[0]
+			JOIN pg_attribute a ON a.attrelid = tc.oid AND a.attnum = i.indkey[{key_position}]
 			LEFT JOIN pg_constraint c
 				ON c.conindid = i.indexrelid AND c.conrelid = i.indrelid AND c.contype IN ('p', 'u')
 			WHERE tc.relname = %(table_name)s
 				AND n.nspname = %(schema)s
 				AND a.attname = %(fieldname)s
 				AND i.indisunique = {"true" if unique else "false"}
-				AND i.indnkeyatts = 1
+				AND i.indnkeyatts = {key_position + 1}
+				{tenant_condition}
 				AND i.indisvalid
 				AND i.indisready
 				AND i.indislive
@@ -1095,6 +1167,8 @@ def modify_query(query):
 	query = REGEXP_PATTERN.sub(_replace_regexp_operator, query)
 	# select from requires ""
 	query = FROM_TAB_PATTERN.sub(r'from "tab\1"', query)
+	if is_multitenant():
+		query = ON_CONFLICT_PATTERN.sub(_prefix_conflict_target, query)
 
 	# only find int (with/without signs), ignore decimals (with/without signs), ignore hashes (which start with numbers),
 	# drop .0 from decimals and add quotes around them

@@ -189,6 +189,9 @@ def get_root_connection():
 
 
 def drop_user_and_database(db_name, db_user):
+	from frappe.cell import assert_not_multitenant
+
+	assert_not_multitenant("drop the database")
 	root_conn = get_root_connection()
 	_drop_database(root_conn, db_name, _get_server_version(root_conn))
 	root_conn.execute_query(sql.SQL("DROP USER IF EXISTS {}").format(sql.Identifier(db_user)))

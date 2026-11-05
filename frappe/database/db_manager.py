@@ -63,6 +63,10 @@ class DbManager:
 		import os
 		import shlex
 		import sys
+
+		from frappe.cell import assert_not_multitenant
+
+		assert_not_multitenant("restore a database dump")
 		from shutil import which
 
 		from frappe.database import get_command
