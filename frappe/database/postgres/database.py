@@ -973,7 +973,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 				"(CASE WHEN i.indnkeyatts > 1 AND i.indkey[0] = (SELECT attnum FROM pg_attribute "
 				f"WHERE attrelid = tc.oid AND attname = '{TENANT_COLUMN}') THEN i.indkey[1] ELSE i.indkey[0] END)"
 			)
-		return self.sql(
+		columns = self.sql(
 			"""
 			SELECT a.column_name AS name,
 			CASE LOWER(a.data_type)
@@ -1012,6 +1012,10 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			{"table_name": table_name, "schema": self.db_schema},
 			as_dict=1,
 		)
+		if is_multitenant():
+			# the cell owns the tenant column, as in get_db_table_columns
+			columns = [column for column in columns if column.name != TENANT_COLUMN]
+		return columns
 
 	def get_column_type(self, doctype, column):
 		"""Return column type from database."""
