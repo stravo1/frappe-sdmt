@@ -412,7 +412,9 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			autocommit=True,
 			context=ADAPTERS,
 			cursor_factory=PostgresCursor,
-			prepare_threshold=2,
+			# in a cell any site's DDL changes the shared tables, and a prepared SELECT * on a changed
+			# table fails with "cached plan must not change result type" and aborts the transaction
+			prepare_threshold=None if frappe.conf.get("cell") else 2,
 		)
 		# set after connecting, not as startup options, which PgBouncer rejects or drops
 		conn.execute(
