@@ -7,6 +7,8 @@ TENANT_SETTING = "frappe.tenant"
 POLICY_NAME = "tenant_isolation"
 # current_setting raises when the setting is missing, so a query without a site fails closed
 TENANT_EXPRESSION = f"current_setting('{TENANT_SETTING}')"
+# as a subquery the setting is read once for each query, not once for each row a scan filters
+POLICY_CONDITION = f"{TENANT_COLUMN} = (SELECT {TENANT_EXPRESSION})"
 INDEX_COLUMNS_PATTERN = re.compile(r"(USING \w+ \()")
 
 
@@ -64,9 +66,9 @@ class TenantTable:
 			# FORCE applies the policy to the table owner too, which is the role sites connect as
 			frappe.db.sql(f"ALTER TABLE {self.quoted_name} FORCE ROW LEVEL SECURITY")
 		if not self.has_policy:
-			condition = f"{TENANT_COLUMN} = {TENANT_EXPRESSION}"
 			frappe.db.sql(
-				f'CREATE POLICY "{POLICY_NAME}" ON {self.quoted_name} USING ({condition}) WITH CHECK ({condition})'
+				f'CREATE POLICY "{POLICY_NAME}" ON {self.quoted_name} '
+				f"USING ({POLICY_CONDITION}) WITH CHECK ({POLICY_CONDITION})"
 			)
 
 	@property
