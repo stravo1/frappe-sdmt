@@ -194,6 +194,9 @@ def get_attach_query():
 		"dbname" if is_postgres else "database": frappe.conf.db_name,
 		"port": frappe.conf.db_port or (5432 if is_postgres else 3306),
 	}
+	if is_postgres and frappe.conf.get("tenant"):
+		# the scanner opens its own connection, which must see this site's rows of the cell
+		settings["options"] = f"-c frappe.tenant={frappe.conf.tenant}"
 	quote = "'" if is_postgres else '"'
 	dsn = " ".join(f"{key}={as_dsn_value(value, quote)}" for key, value in settings.items())
 
