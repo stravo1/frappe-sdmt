@@ -550,20 +550,20 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 	def get_site_tables(self) -> list[str]:
 		"""Tables of the DocTypes that this site has. Another site of the cell may have made more.
 
-		Not cached: inserting a DocType row changes the result without any DDL.
+		Not cached: inserting a DocType row changes the result without any DDL. pg_class and an IN
+		subquery keep it near 1 ms; information_schema checks privileges row by row and took 100 ms.
 		"""
 		return self.sql(
-			"""select t.table_name
-			from information_schema.tables t
-			where t.table_catalog = %(catalog)s
-				and t.table_type = 'BASE TABLE'
-				and t.table_schema = %(schema)s
+			"""select c.relname
+			from pg_class c
+			where c.relnamespace = to_regnamespace(%(schema)s)
+				and c.relkind in ('r', 'p')
 				and (
-					t.table_name not like 'tab%%'
-					or t.table_name in %(core_tables)s
-					or exists (select 1 from "tabDocType" d where 'tab' || d.name = t.table_name)
+					c.relname not like 'tab%%'
+					or c.relname in %(core_tables)s
+					or c.relname in (select 'tab' || d.name from "tabDocType" d)
 				)""",
-			{"catalog": self.cur_db_name, "schema": self.db_schema, "core_tables": tuple(CORE_TABLES)},
+			{"schema": self.db_schema, "core_tables": tuple(CORE_TABLES)},
 			pluck=True,
 		)
 
