@@ -761,6 +761,10 @@ def validate_api_key_secret(api_key, api_secret, frappe_authorization_source=Non
 
 	doctype = frappe_authorization_source or "User"
 	try:
+		# on postgres a failed lookup aborts the transaction, so reject sources without the fields first
+		meta = frappe.get_meta(doctype)
+		if not (meta.has_field("api_key") and meta.has_field("enabled")):
+			raise frappe.AuthenticationError
 		docname = frappe.db.get_value(
 			doctype=doctype, filters={"api_key": api_key, "enabled": True}, fieldname=["name"]
 		)

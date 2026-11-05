@@ -629,6 +629,8 @@ class TestAPIKeyAuthFailureLog(IntegrationTestCase):
 			validate_api_key_secret(self.api_key, "x", frappe_authorization_source="ToDo")
 
 		self.assertEqual(self._entries(), [])
+		# a source without api key fields must not leave the transaction aborted (postgres)
+		self.assertEqual(frappe.db.sql("select 1")[0][0], 1)
 
 
 class TestLoginAttemptTracker(IntegrationTestCase):
