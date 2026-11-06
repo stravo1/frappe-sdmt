@@ -134,7 +134,7 @@ class PostgresTable(DBTable):
 		table = self.get_table_for_create()
 		# creating sequence(s)
 		if not self.meta.issingle and self.meta.autoname == "autoincrement":
-			frappe.db.create_sequence(self.doctype, check_not_exists=True, schema=self.site_schema)
+			frappe.db.create_sequence(self.doctype, check_not_exists=True)
 			name_column = "name bigint primary key"
 
 		elif not self.meta.issingle and self.meta.autoname == "UUID":

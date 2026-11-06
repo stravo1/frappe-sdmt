@@ -192,6 +192,18 @@ class TestCellIsolation(IntegrationTestCase):
 		shared = self.other.execute("SELECT to_regclass(%s)", (f'public."{table}"',)).fetchone()[0]
 		self.assertIsNone(shared)
 
+	def test_switching_a_custom_doctype_to_autoincrement_keeps_the_sequence_in_the_site_schema(self):
+		doctype = new_doctype().insert()
+		table, sequence = f"tab{doctype.name}", f"{frappe.scrub(doctype.name)}_id_seq"
+		self.addCleanup(self.drop_site_objects, table, sequence)
+		self.addCleanup(frappe.delete_doc, "DocType", doctype.name, force=True)
+
+		doctype.autoname = "autoincrement"
+		doctype.save()
+
+		self.assertTrue(frappe.db.sql("SELECT to_regclass(%s)", (f'"{get_site_schema()}".{sequence}',))[0][0])
+		self.assertIsNone(frappe.db.sql("SELECT to_regclass(%s)", (f"public.{sequence}",))[0][0])
+
 	def drop_site_objects(self, table: str, sequence: str):
 		frappe.db.sql_ddl(f'DROP TABLE IF EXISTS "{get_site_schema()}"."{table}"')
 		frappe.db.sql_ddl(f'DROP SEQUENCE IF EXISTS "{get_site_schema()}".{sequence}')

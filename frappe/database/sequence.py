@@ -25,6 +25,17 @@ SEQUENCE_CACHE = 0
 SQLITE_SEQUENCE_TABLE = "__frappe_sqlite_sequences"
 
 
+def get_sequence_schema(doctype_name: str) -> str | None:
+	"""In a cell a custom DocType's sequence goes in the site schema, next to its table. Others use search_path."""
+	from frappe.cell import is_multitenant
+
+	if not is_multitenant() or not db.get_value("DocType", doctype_name, "custom"):
+		return None
+	from frappe.database.postgres.tenancy import get_site_schema
+
+	return get_site_schema()
+
+
 def create_sequence(
 	doctype_name: str,
 	*,
@@ -37,7 +48,6 @@ def create_sequence(
 	increment_by: int = 0,
 	min_value: int = 0,
 	max_value: int = 0,
-	schema: str | None = None,
 ) -> str:
 	sequence_name = scrub(doctype_name + slug)
 
@@ -76,7 +86,7 @@ def create_sequence(
 	if check_not_exists:
 		query += " if not exists"
 
-	# a cell puts the sequence of a custom DocType in the site schema, next to its table
+	schema = get_sequence_schema(doctype_name)
 	query += f' "{schema}".{sequence_name}' if schema else f" {sequence_name}"
 
 	if increment_by:
