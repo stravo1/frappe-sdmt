@@ -85,16 +85,15 @@ class CustomValueTable(Table):
 	__getitem__ = ignore_copy(get_field)
 
 
-class CustomValuesUpdate(Term):
-	"""`_custom || <values>` for an UPDATE: set some Custom Field keys and keep the others."""
-
-	def __init__(self, values: dict):
-		super().__init__()
-		self.values = json.dumps(values, default=str)
-
-	def get_sql(self, **kwargs) -> str:
-		column = format_quotes(CUSTOM_COLUMN, kwargs.get("quote_char"))
-		return f"{column} || CAST({self.wrap_constant(self.values).get_sql(**kwargs)} AS jsonb)"
+def get_custom_values_set_sql(updates: list[tuple[Field, Term]], **kwargs) -> str:
+	"""`_custom = _custom || jsonb_build_object(...)` for the Custom Field updates of one UPDATE.
+	It sets their keys and keeps the others. Values are stored as text; reads cast them back."""
+	column = format_quotes(CUSTOM_COLUMN, kwargs.get("quote_char"))
+	pairs = ", ".join(
+		f"'{field.name.replace(chr(39), chr(39) * 2)}', CAST({value.get_sql(**kwargs)} AS text)"
+		for field, value in updates
+	)
+	return f"{column}={column} || jsonb_build_object({pairs})"
 
 
 def pack_custom_values(doctype: str, row: dict) -> dict:

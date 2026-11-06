@@ -245,6 +245,13 @@ class TestCellIsolation(IntegrationTestCase):
 		)
 		frappe.db.set_value("ToDo", todo.name, region, "south")
 		self.assertEqual(frappe.db.get_value("ToDo", todo.name, [region, "description"]), ("south", "custom"))
+		table = frappe.qb.DocType("ToDo")
+		frappe.qb.update(table).set(table[region], "west").set(table.description, "both").where(
+			table.name == todo.name
+		).run()
+		self.assertEqual(
+			frappe.db.get_value("ToDo", todo.name, [region, due]), ("west", datetime.date(2026, 1, 2))
+		)
 
 	def test_custom_value_fields_follow_the_meta_after_a_rollback(self):
 		region = self.add_custom_field("Data")

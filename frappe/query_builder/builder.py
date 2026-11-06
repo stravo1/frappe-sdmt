@@ -99,7 +99,27 @@ class RecursiveMySQLQueryBuilder(RecursiveCTEMixin, MySQLQueryBuilder):
 
 
 class RecursivePostgreSQLQueryBuilder(RecursiveCTEMixin, PostgreSQLQueryBuilder):
-	pass
+	def _set_sql(self, **kwargs) -> str:
+		"""In a cell a standard DocType's Custom Fields are keys of `_custom`, so they are set there."""
+		from frappe.database.postgres.custom_values import (
+			CustomValueTable,
+			get_custom_value_fields,
+			get_custom_values_set_sql,
+		)
+
+		table = self._update_table
+		if not isinstance(table, CustomValueTable):
+			return super()._set_sql(**kwargs)
+		custom_fields = get_custom_value_fields(table.doctype)
+		custom = [(field, value) for field, value in self._updates if field.name in custom_fields]
+		if not custom:
+			return super()._set_sql(**kwargs)
+		columns = [
+			f"{field.get_sql(**dict(kwargs, with_namespace=False))}={value.get_sql(**kwargs)}"
+			for field, value in self._updates
+			if field.name not in custom_fields
+		]
+		return " SET " + ",".join([*columns, get_custom_values_set_sql(custom, **kwargs)])
 
 
 class RecursiveSQLLiteQueryBuilder(RecursiveCTEMixin, SQLLiteQueryBuilder):
