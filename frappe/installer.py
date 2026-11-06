@@ -17,7 +17,7 @@ from semantic_version import Version
 
 import frappe
 from frappe import _
-from frappe.cell import allow_shared_ddl, assert_not_multitenant
+from frappe.cell import allow_shared_ddl, is_multitenant
 from frappe.defaults import _clear_cache
 from frappe.utils import cint, comma_and, is_git_url
 from frappe.utils.dashboard import sync_dashboards
@@ -571,8 +571,6 @@ def reapply_disabled_app_state():
 def remove_app(app_name, dry_run=False, yes=False, no_backup=False, force=False):
 	"""Remove app and all linked to the app's module with the app from a site."""
 
-	# it drops the app's tables, which the other sites of a cell share
-	assert_not_multitenant(f"remove app {app_name}")
 	site = frappe.local.site
 	app_hooks = frappe.get_hooks(app_name=app_name)
 
@@ -719,11 +717,17 @@ def _get_module_linked_doctype_field_map() -> dict[str, str]:
 
 
 def _delete_doctypes(doctypes: list[str], dry_run: bool) -> None:
+	# the other sites of a cell share the app's tables, so a cell site deletes only its own rows
+	in_cell = is_multitenant()
 	for doctype in set(doctypes):
-		print(f"* dropping Table for '{doctype}'...")
-		if not dry_run:
+		print(f"* {'deleting rows of' if in_cell else 'dropping'} Table for '{doctype}'...")
+		if dry_run:
+			continue
+		if not in_cell:
 			frappe.db.sql_ddl(f"DROP TABLE IF EXISTS `tab{doctype}`")
-			frappe.delete_doc("DocType", doctype, ignore_on_trash=True, force=True)
+		elif frappe.db.table_exists(doctype):
+			frappe.db.truncate(doctype)
+		frappe.delete_doc("DocType", doctype, ignore_on_trash=True, force=True)
 
 
 def post_install(rebuild_website=False):

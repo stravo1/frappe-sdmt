@@ -281,6 +281,25 @@ class TestCellIsolation(IntegrationTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "cannot be unique"):
 			self.add_custom_field("Data", unique=1)
 
+	def test_installed_apps_belong_to_each_site(self):
+		installed_apps = """SELECT defvalue FROM "tabDefaultValue"
+			WHERE parent = '__global' AND defkey = 'installed_apps'"""
+		(other_apps,) = self.other.execute(installed_apps).fetchone()
+		self.other.execute(
+			"""UPDATE "tabDefaultValue" SET defvalue = %s WHERE parent = '__global' AND defkey = 'installed_apps'""",
+			(json.dumps([*json.loads(other_apps), "other_site_app"]),),
+		)
+		self.addCleanup(
+			self.other.execute,
+			"""UPDATE "tabDefaultValue" SET defvalue = %s WHERE parent = '__global' AND defkey = 'installed_apps'""",
+			(other_apps,),
+		)
+		frappe.db.commit()
+		frappe.clear_cache()
+
+		self.assertNotIn("other_site_app", frappe.get_installed_apps())
+		self.assertNotIn("other_site_app", frappe.get_hooks("app_name"))
+
 	def test_truncate_empties_only_this_site(self):
 		name = self.insert_other_todo(f"kept-{frappe.generate_hash(length=8)}")
 
