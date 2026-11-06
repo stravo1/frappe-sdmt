@@ -174,6 +174,16 @@ def add_site_domain(domain: str):
 	_domain_sites.pop(domain, None)
 
 
+def get_site_domains() -> list[str]:
+	"""The domains that route to the current site of a cell, its own name first."""
+	from frappe.database.postgres.site_registry import get_site_domains as get_registry_domains
+
+	if not is_multitenant():
+		frappe.throw(_("Only a cell site has domains in a registry"), title=_("Not a Cell Site"))
+	with owner_connection():
+		return get_registry_domains(frappe.local.site)
+
+
 def remove_site_domain(domain: str):
 	from frappe.database.postgres.site_registry import remove_domain
 

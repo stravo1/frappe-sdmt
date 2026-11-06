@@ -12,6 +12,7 @@ from frappe.cell import (
 	Cell,
 	add_site_domain,
 	allow_shared_ddl,
+	get_site_domains,
 	get_site_for_host,
 	remove_site_domain,
 	set_site_suspended,
@@ -342,6 +343,7 @@ class TestSiteRoles(IntegrationTestCase):
 		self.assertEqual(get_site_for_host(domain, sites_path), domain)
 
 		add_site_domain(domain)
+		self.assertEqual(get_site_domains(), [site, domain])
 		self.assertEqual(get_site_for_host(f"{domain.upper()}:8000", sites_path), site)
 		with self.assertRaisesRegex(frappe.ValidationError, "is a domain of site"):
 			add_site_domain(domain)

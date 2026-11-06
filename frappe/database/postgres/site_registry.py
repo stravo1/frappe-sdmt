@@ -54,6 +54,15 @@ def remove_domain(site: str, domain: str):
 		frappe.throw(_("{0} is not a domain of site {1}").format(domain, site), title=_("Invalid Domain"))
 
 
+def get_site_domains(site: str) -> list[str]:
+	"""As the cell owner. The site's own name comes first."""
+	return frappe.db.sql(
+		f"SELECT domain FROM {DOMAINS_TABLE} WHERE site = %s ORDER BY domain <> site, domain",
+		(site,),
+		pluck=True,
+	)
+
+
 def get_scheduled_sites(connection: psycopg.Connection) -> dict[str, bool]:
 	"""On a plain owner connection: each site of the cell, and whether the scheduler must visit it now."""
 	try:
