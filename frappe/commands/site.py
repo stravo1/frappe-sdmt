@@ -200,6 +200,34 @@ def upgrade_cell_roles(cell, db_root_username, db_root_password):
 	)
 
 
+@click.command("suspend-site")
+@pass_context
+def suspend_site(context: CliCtxObj):
+	"Refuse every request, job and login of a cell site until resume-site"
+	set_sites_suspended(context, True)
+
+
+@click.command("resume-site")
+@pass_context
+def resume_site(context: CliCtxObj):
+	"Let a suspended cell site log in again"
+	set_sites_suspended(context, False)
+
+
+def set_sites_suspended(context: CliCtxObj, suspended: bool):
+	from frappe.cell import set_site_suspended
+
+	for site in context.sites:
+		try:
+			frappe.init(site)
+			set_site_suspended(suspended)
+			print("Suspended" if suspended else "Resumed", site)
+		finally:
+			frappe.destroy()
+	if not context.sites:
+		raise SiteNotSpecifiedError
+
+
 @click.command("restore")
 @click.argument(
 	"sql-file-path",
@@ -1839,6 +1867,8 @@ def sync_desktop_icons(context: CliCtxObj):
 commands = [
 	new_cell,
 	upgrade_cell_roles,
+	suspend_site,
+	resume_site,
 	add_system_manager,
 	add_user_for_sites,
 	add_db_index,

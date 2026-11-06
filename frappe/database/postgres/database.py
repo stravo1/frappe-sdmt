@@ -432,15 +432,22 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 
 		# frappe sends its own START TRANSACTION and COMMIT, so psycopg must not add a BEGIN of its
 		# own. Connections last one request or job, so prepare early to reuse within one.
-		conn = psycopg.connect(
-			**conn_settings,
-			autocommit=True,
-			context=ADAPTERS,
-			cursor_factory=PostgresCursor,
-			# in a cell any site's DDL changes the shared tables, and a prepared SELECT * on a changed
-			# table fails with "cached plan must not change result type" and aborts the transaction
-			prepare_threshold=None if frappe.conf.get("cell") else 2,
-		)
+		try:
+			conn = psycopg.connect(
+				**conn_settings,
+				autocommit=True,
+				context=ADAPTERS,
+				cursor_factory=PostgresCursor,
+				# in a cell any site's DDL changes the shared tables, and a prepared SELECT * on a changed
+				# table fails with "cached plan must not change result type" and aborts the transaction
+				prepare_threshold=None if frappe.conf.get("cell") else 2,
+			)
+		except psycopg.OperationalError:
+			from frappe.database.postgres.site_roles import is_site_suspended
+
+			if self.user == frappe.conf.get("db_user") and is_site_suspended():
+				raise frappe.SiteSuspendedError(f"Site {frappe.local.site} is suspended")
+			raise
 		# set after connecting, not as startup options, which PgBouncer rejects or drops
 		conn.execute(
 			sql.SQL(

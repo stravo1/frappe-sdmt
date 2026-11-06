@@ -23,6 +23,7 @@ import frappe.storage.serve
 import frappe.utils.response
 from frappe import _
 from frappe.auth import SAFE_HTTP_METHODS, UNSAFE_HTTP_METHODS, HTTPRequest, check_request_ip, validate_auth
+from frappe.cell import is_multitenant
 from frappe.integrations.oauth2 import get_resource_url, handle_wellknown, is_oauth_metadata_enabled
 from frappe.middlewares import StaticDataMiddleware
 from frappe.permissions import handle_does_not_exist_error
@@ -163,7 +164,7 @@ def application(request: Request):
 
 	except Exception as e:
 		response = e.get_response(request.environ) if isinstance(e, HTTPException) else handle_exception(e)
-		if db := getattr(frappe.local, "db", None):
+		if (db := getattr(frappe.local, "db", None)) and not isinstance(e, frappe.SiteSuspendedError):
 			db.rollback(chain=True)
 
 	else:
@@ -222,6 +223,8 @@ def init_request(request):
 	frappe.local.is_ajax = request.headers.get("X-Requested-With") == "XMLHttpRequest"
 
 	frappe.connect(set_admin_as_user=False)
+	if is_multitenant():
+		frappe.db.connect()
 	if frappe.local.conf.maintenance_mode:
 		if frappe.local.conf.get("allow_reads_during_maintenance", True):
 			setup_read_only_mode()
@@ -389,6 +392,9 @@ def make_form_dict(request: Request):
 
 @handle_does_not_exist_error
 def handle_exception(e):
+	if isinstance(e, frappe.SiteSuspendedError):
+		return Response(_("This site is suspended."), status=503)
+
 	response = None
 	http_status_code = getattr(e, "http_status_code", 500)
 	accept_header = frappe.get_request_header("Accept") or ""

@@ -143,6 +143,8 @@ def enqueue_events_for_site(site: str) -> None:
 		enqueue_events()
 
 		frappe.logger("scheduler").debug(f"Queued events for site {site}")
+	except frappe.SiteSuspendedError:
+		frappe.logger("scheduler").debug(f"Site {site} is suspended")
 	except Exception as e:
 		if frappe.db.is_access_denied(e):
 			frappe.logger("scheduler").debug(f"Access denied for site {site}")

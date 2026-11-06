@@ -87,13 +87,43 @@ def create_site_role(owner: str, tenant: str, site_schema: str) -> tuple[str, st
 	return role, password
 
 
+def check_site_role(role: str):
+	"""Refuse a role without a mapping row, such as the cell owner."""
+	if not frappe.db.sql(f"SELECT 1 FROM {ROLE_MAP} WHERE role_name = %s", (role,)):
+		frappe.throw(_("{0} is not the login role of a site").format(role), title=_("Invalid Role"))
+
+
 def drop_site_role(role: str):
 	"""As the cell owner: drop a site's login role, what it owns, and its mapping row."""
-	if not frappe.db.sql(f"DELETE FROM {ROLE_MAP} WHERE role_name = %s RETURNING role_name", (role,)):
-		frappe.throw(_("{0} is not the login role of a site").format(role), title=_("Invalid Role"))
+	check_site_role(role)
+	frappe.db.sql(f"DELETE FROM {ROLE_MAP} WHERE role_name = %s", (role,))
 	identifier = sql.Identifier(role)
 	frappe.db.sql(sql.SQL("DROP OWNED BY {}").format(identifier).as_string())
 	frappe.db.sql(sql.SQL("DROP ROLE {}").format(identifier).as_string())
+
+
+def set_site_role_login(role: str, can_login: bool):
+	"""As the cell owner. Sessions end after the commit, so that a reconnect is refused."""
+	check_site_role(role)
+	login = sql.SQL("LOGIN" if can_login else "NOLOGIN")
+	frappe.db.sql(sql.SQL("ALTER ROLE {} {}").format(sql.Identifier(role), login).as_string())
+	if not can_login:
+		frappe.db.commit()
+		frappe.db.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", (role,))
+
+
+def is_site_suspended() -> bool:
+	"""Opens an owner connection: a suspended site's own role cannot log in to check."""
+	from frappe.cell import owner_connection
+
+	if not uses_site_role():
+		return False
+	with owner_connection():
+		return bool(
+			frappe.db.sql(
+				"SELECT 1 FROM pg_roles WHERE rolname = %s AND NOT rolcanlogin", (frappe.conf.db_user,)
+			)
+		)
 
 
 def uses_site_role() -> bool:

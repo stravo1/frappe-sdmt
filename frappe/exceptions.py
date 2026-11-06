@@ -66,6 +66,10 @@ class SessionStopped(Exception):
 	http_status_code = 503
 
 
+class SiteSuspendedError(Exception):
+	http_status_code = 503
+
+
 class UnsupportedMediaType(Exception):
 	http_status_code = 415
 

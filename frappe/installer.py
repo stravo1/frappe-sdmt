@@ -17,7 +17,7 @@ from semantic_version import Version
 
 import frappe
 from frappe import _
-from frappe.cell import allow_shared_ddl, is_multitenant
+from frappe.cell import allow_shared_ddl, is_multitenant, owner_connection
 from frappe.defaults import _clear_cache
 from frappe.utils import cint, comma_and, is_git_url
 from frappe.utils.dashboard import sync_dashboards
@@ -221,11 +221,10 @@ def drop_cell_site():
 	from frappe.database.postgres.tenancy import delete_tenant
 
 	role = frappe.conf.db_user if uses_site_role() else None
-	with allow_shared_ddl():
+	with owner_connection():
 		delete_tenant(frappe.conf.tenant)
 		if role:
 			drop_site_role(role)
-		frappe.db.commit()
 
 
 def find_org(org_repo: str) -> tuple[str, str]:

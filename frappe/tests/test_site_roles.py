@@ -7,12 +7,14 @@ import psycopg
 from psycopg import sql
 
 import frappe
-from frappe.cell import Cell, allow_shared_ddl
+from frappe.cell import Cell, allow_shared_ddl, set_site_suspended
 from frappe.core.doctype.doctype.test_doctype import new_doctype
+from frappe.database import get_db
 from frappe.database.postgres.site_roles import (
 	create_site_role,
 	drop_site_role,
 	get_cell_owner,
+	is_site_suspended,
 	uses_site_role,
 )
 from frappe.database.postgres.tenancy import get_site_schema
@@ -304,3 +306,36 @@ class TestSiteRoles(IntegrationTestCase):
 		):
 			drop_site_role(get_cell_owner())
 		self.assertTrue(frappe.db.sql("SELECT to_regrole(%s)", (get_cell_owner(),))[0][0])
+
+	def test_suspended_site_cannot_log_in_until_resumed(self):
+		tenant = frappe.generate_hash(length=16)
+		with patch.dict(frappe.conf, {"tenant": tenant}), allow_shared_ddl():
+			role, password = create_site_role(get_cell_owner(), tenant, get_site_schema(tenant))
+		site_conf = {"tenant": tenant, "db_user": role, "db_password": password}
+		self.addCleanup(lambda: patch.dict(frappe.conf, site_conf)(drop_cell_site)())
+		config = Cell(frappe.conf.cell).get_config()
+		credentials = dict(
+			user=role, password=password, host=config.get("db_host"), port=config.get("db_port")
+		)
+
+		session = psycopg.connect(dbname=config["db_name"], autocommit=True, **credentials)
+		self.addCleanup(session.close)
+		with patch.dict(frappe.conf, site_conf):
+			set_site_suspended(True)
+			self.assertTrue(is_site_suspended())
+			with self.assertRaises(frappe.SiteSuspendedError):
+				get_db(cur_db_name=config["db_name"], **credentials).sql("SELECT 1")
+		with self.assertRaises(psycopg.OperationalError):
+			session.execute("SELECT 1")
+		with self.assertRaises(psycopg.OperationalError):
+			psycopg.connect(dbname=config["db_name"], **credentials)
+
+		with patch.dict(frappe.conf, site_conf):
+			set_site_suspended(False)
+			self.assertFalse(is_site_suspended())
+		psycopg.connect(dbname=config["db_name"], **credentials).close()
+
+	def test_cannot_suspend_a_site_that_logs_in_as_the_cell_owner(self):
+		with patch.dict(frappe.conf, {"db_user": get_cell_owner()}):
+			with self.assertRaisesRegex(frappe.ValidationError, "can be suspended"):
+				set_site_suspended(True)

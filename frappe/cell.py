@@ -1,10 +1,11 @@
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from psycopg import sql
 
 import frappe
+from frappe import _
 
 CELLS_FOLDER = "cells"
 REGISTRY_TABLE = "__Cell Site"
@@ -18,6 +19,23 @@ def is_multitenant() -> bool:
 
 
 @contextmanager
+def owner_connection():
+	"""Run the block on a new connection as the cell owner and commit it. The site connection comes back after."""
+	original = getattr(frappe.local, "db", None)
+	owner = Cell(frappe.conf.cell).get_owner_connection()
+	frappe.local.db = owner
+	try:
+		yield
+		owner.commit()
+	except Exception:
+		owner.rollback()
+		raise
+	finally:
+		frappe.local.db = original
+		owner.close()
+
+
+@contextmanager
 def allow_shared_ddl():
 	"""For site logins, commit the current transaction before owner work and restore its connection."""
 	from frappe.database.postgres.shared_ddl_guard import ALLOW_SETTING
@@ -27,29 +45,36 @@ def allow_shared_ddl():
 	if not is_multitenant() or frappe.flags.in_shared_ddl:
 		yield
 		return
-	original = frappe.local.db
-	owner = None
-	try:
-		if uses_site_role():
-			original.commit()
-			owner = Cell(frappe.conf.cell).get_owner_connection()
-			frappe.local.db = owner
+	if uses_site_role():
+		frappe.db.commit()
+		connection = owner_connection()
+	else:
+		connection = nullcontext()
+	with connection:
 		frappe.flags.in_shared_ddl = True
-		frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
-		setup_cell_roles(frappe.db.user)
-		ensure_tenant_tables()
-		yield
-		frappe.db.sql(f"RESET {ALLOW_SETTING}")
-		if owner:
-			owner.commit()
-	except Exception:
-		frappe.db.rollback()
-		raise
-	finally:
-		frappe.flags.in_shared_ddl = False
-		frappe.local.db = original
-		if owner:
-			owner.close()
+		try:
+			frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
+			setup_cell_roles(frappe.db.user)
+			ensure_tenant_tables()
+			yield
+			frappe.db.sql(f"RESET {ALLOW_SETTING}")
+		except Exception:
+			frappe.db.rollback()
+			raise
+		finally:
+			frappe.flags.in_shared_ddl = False
+
+
+def set_site_suspended(suspended: bool):
+	"""Postgres refuses every new connection of a suspended site. Suspending also ends its open sessions."""
+	from frappe.database.postgres.site_roles import set_site_role_login, uses_site_role
+
+	if not uses_site_role():
+		frappe.throw(
+			_("Only a cell site with its own login role can be suspended"), title=_("Cannot Suspend Site")
+		)
+	with owner_connection():
+		set_site_role_login(frappe.conf.db_user, can_login=not suspended)
 
 
 def validate_cell_site_config(config: dict):
