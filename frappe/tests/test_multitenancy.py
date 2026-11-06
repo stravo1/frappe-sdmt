@@ -364,6 +364,37 @@ class TestCellIsolation(IntegrationTestCase):
 		self.assertFalse(frappe.db.table_exists(doctype.name))
 		self.assertEqual(frappe.db.get_tables(), frappe.db.get_site_tables(cached=False))
 
+	def test_unique_keys_start_with_the_tenant_column(self):
+		for query, expected in (
+			(
+				'ALTER TABLE "tabDock" ADD CONSTRAINT "a key" UNIQUE ("app")',
+				'ALTER TABLE "tabDock" ADD CONSTRAINT "a key" UNIQUE ("tenant", "app")',
+			),
+			(
+				'CREATE UNIQUE INDEX "k" ON "tabDock" ("app")',
+				'CREATE UNIQUE INDEX "k" ON "tabDock" ("tenant", "app")',
+			),
+			(
+				'CREATE UNIQUE INDEX "k" ON "tabDock" ("tenant", "app")',
+				'CREATE UNIQUE INDEX "k" ON "tabDock" ("tenant", "app")',
+			),
+			(
+				'CREATE TABLE "tabNew" (name varchar(140) UNIQUE)',
+				'CREATE TABLE "tabNew" (name varchar(140) UNIQUE)',
+			),
+		):
+			with self.subTest(query=query):
+				self.assertEqual(modify_query(query), expected)
+
+		without_tenant = frappe.db.sql(
+			"""SELECT pg_get_indexdef(x.indexrelid) FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid
+			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = x.indkey[0]
+			WHERE x.indisunique AND c.relnamespace = 'public'::regnamespace AND c.relname LIKE 'tab%%'
+			AND a.attname <> 'tenant'""",
+			pluck=True,
+		)
+		self.assertEqual(without_tenant, [])
+
 	def test_conflict_targets_get_the_tenant_column(self):
 		self.assertEqual(
 			modify_query('insert into "tabSeries" (name) values (%s) on conflict (name) do nothing'),

@@ -173,6 +173,13 @@ ON_CONFLICT_PATTERN = re.compile(
 	SKIP_DATA_TOKEN_REGEX + r"| (?P<conflict>\bON\s+CONFLICT\s*\()",
 	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
+# a unique key in a cell is unique for each site, so it starts with the tenant column
+UNIQUE_KEY_PATTERN = re.compile(
+	SKIP_DATA_TOKEN_REGEX
+	+ r"""| (?P<unique>(?:\bCREATE\s+UNIQUE\s+INDEX\b[^(;]*?|\bADD\s+CONSTRAINT\s+(?:"(?:[^"]|"")*"|\S+)\s+UNIQUE\s*)\()
+	(?!\s*"?tenant"?\s*[,)])""",
+	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
+)
 # MySQL's REGEXP / NOT REGEXP -> postgres `~*` / `!~*` (case-insensitive, matching MySQL's default
 # collation).
 REGEXP_PATTERN = re.compile(
@@ -212,6 +219,12 @@ def _prefix_conflict_target(match: re.Match) -> str:
 	if (skipped := match.group("skip")) is not None:
 		return skipped
 	return f'{match.group("conflict")}"{TENANT_COLUMN}", '
+
+
+def _prefix_unique_key(match: re.Match) -> str:
+	if (skipped := match.group("skip")) is not None:
+		return skipped
+	return f'{match.group("unique")}"{TENANT_COLUMN}", '
 
 
 def _quote_compared_number(match: re.Match) -> str:
@@ -1271,6 +1284,8 @@ def modify_query(query):
 	query = FROM_TAB_PATTERN.sub(r'from "tab\1"', query)
 	if is_multitenant():
 		query = ON_CONFLICT_PATTERN.sub(_prefix_conflict_target, query)
+		if "unique" in query.lower():
+			query = UNIQUE_KEY_PATTERN.sub(_prefix_unique_key, query)
 
 	# only find int (with/without signs), ignore decimals (with/without signs), ignore hashes (which start with numbers),
 	# drop .0 from decimals and add quotes around them
