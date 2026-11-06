@@ -17,7 +17,7 @@ from semantic_version import Version
 
 import frappe
 from frappe import _
-from frappe.cell import allow_shared_ddl, is_multitenant, owner_connection
+from frappe.cell import allow_shared_ddl, get_doctype_shared_meta_app, is_multitenant, owner_connection
 from frappe.defaults import _clear_cache
 from frappe.utils import cint, comma_and, is_git_url
 from frappe.utils.dashboard import sync_dashboards
@@ -691,7 +691,7 @@ def _delete_modules(modules: list[str], dry_run: bool) -> list[str]:
 			if not dry_run:
 				if doctype.issingle:
 					frappe.delete_doc(doctype.name, doctype.name, ignore_on_trash=True, force=True)
-					frappe.delete_doc("DocType", doctype.name, ignore_on_trash=True, force=True)
+					delete_doctype_row(doctype.name)
 				else:
 					drop_doctypes.append(doctype.name)
 
@@ -758,6 +758,12 @@ def _delete_doctypes(doctypes: list[str], dry_run: bool) -> None:
 			frappe.db.sql_ddl(f"DROP TABLE IF EXISTS `tab{doctype}`")
 		elif frappe.db.table_exists(doctype):
 			frappe.db.truncate(doctype)
+		delete_doctype_row(doctype)
+
+
+def delete_doctype_row(doctype: str):
+	# the other sites of the cell read the shared rows, and this site hides them once the app is gone
+	if not get_doctype_shared_meta_app(doctype):
 		frappe.delete_doc("DocType", doctype, ignore_on_trash=True, force=True)
 
 

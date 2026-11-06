@@ -8,9 +8,10 @@ perms will get synced only if none exist
 import glob
 import os
 import re
+from contextlib import nullcontext
 
 import frappe
-from frappe.cell import has_shared_meta, shared_meta
+from frappe.cell import get_doctype_shared_meta_app, has_shared_meta, shared_meta
 from frappe.desk.doctype.desktop_icon.desktop_icon import import_desktop_icon_fixtures
 from frappe.modules.import_file import import_file_by_path
 from frappe.modules.patch_handler import _patch_mode
@@ -261,7 +262,8 @@ def remove_orphan_doctypes():
 
 	print(f"Orphaned DocType(s) found: {', '.join(orphan_doctypes)}")
 	for i, name in enumerate(orphan_doctypes):
-		frappe.delete_doc("DocType", name, force=True, ignore_missing=True)
+		with shared_meta(app) if (app := get_doctype_shared_meta_app(name)) else nullcontext():
+			frappe.delete_doc("DocType", name, force=True, ignore_missing=True)
 		update_progress_bar("Deleting orphaned DocTypes", i, len(orphan_doctypes))
 	frappe.db.commit()
 	print()

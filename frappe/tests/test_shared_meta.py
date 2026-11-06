@@ -7,6 +7,8 @@ import frappe
 from frappe.cell import has_shared_meta, shared_meta
 from frappe.database.postgres.site_roles import uses_site_role
 from frappe.database.postgres.tenancy import META_TABLES, get_shared_tenant
+from frappe.installer import delete_doctype_row
+from frappe.model.sync import remove_orphan_doctypes
 from frappe.tests import IntegrationTestCase
 from frappe.tests.test_multitenancy import connect_to_cell, get_other_site_of_cell
 
@@ -35,12 +37,20 @@ class TestSharedMeta(IntegrationTestCase):
 				)
 
 	def test_site_cannot_change_shared_rows(self):
-		description = frappe.db.get_value("DocType", "ToDo", "description")
-		frappe.db.sql("""UPDATE "tabDocType" SET description = 'changed' WHERE name = 'ToDo'""")
-		frappe.db.sql("""DELETE FROM "tabDocField" WHERE parent = 'ToDo'""")
-		self.assertEqual(frappe.db.get_value("DocType", "ToDo", "description"), description)
-		self.assertTrue(frappe.db.count("DocField", {"parent": "ToDo"}))
-		frappe.db.rollback()
+		changes = {
+			"update": lambda: frappe.db.sql(
+				"""UPDATE "tabDocType" SET description = 'x' WHERE name = 'ToDo'"""
+			),
+			"delete": lambda: frappe.db.sql("""DELETE FROM "tabDocField" WHERE parent = 'ToDo'"""),
+			"set_value": lambda: frappe.db.set_value("DocType", "ToDo", "description", "x"),
+		}
+		for label, change in changes.items():
+			with self.subTest(label):
+				with self.assertRaisesRegex(
+					psycopg.errors.InsufficientPrivilege, "standard DocType ToDo: app frappe owns"
+				):
+					change()
+				frappe.db.rollback()
 		with self.assertRaises(psycopg.errors.InsufficientPrivilege):
 			frappe.db.sql(
 				'INSERT INTO "tabDocType" (name, tenant) VALUES (%s, %s)',
@@ -69,6 +79,24 @@ class TestSharedMeta(IntegrationTestCase):
 		frappe.reload_doc("desk", "doctype", "todo", force=True)
 		self.assertEqual(self.get_tenants("ToDo"), [get_shared_tenant("frappe")])
 		self.assertIn("description", [field.fieldname for field in frappe.get_meta("ToDo").fields])
+
+	def test_uninstall_keeps_the_shared_rows(self):
+		delete_doctype_row("ToDo")
+		self.assertEqual(self.get_tenants("ToDo"), [get_shared_tenant("frappe")])
+		frappe.db.rollback()
+
+	def test_an_orphan_shared_doctype_is_deleted_as_its_app(self):
+		name = f"Test Orphan {frappe.generate_hash(length=6)}"
+		with shared_meta("frappe"):
+			frappe.db.sql('INSERT INTO "tabDocType" (name, module) VALUES (%s, %s)', (name, "Core"))
+		self.addCleanup(self.delete_frappe_doctype, name)
+		remove_orphan_doctypes()
+		self.assertFalse(self.get_tenants(name))
+
+	def delete_frappe_doctype(self, name):
+		frappe.db.rollback()
+		with shared_meta("frappe"):
+			frappe.db.sql('DELETE FROM "tabDocType" WHERE name = %s', (name,))
 
 	def test_reloading_an_unchanged_doctype_keeps_the_site_transaction(self):
 		frappe.reload_doc("desk", "doctype", "todo")

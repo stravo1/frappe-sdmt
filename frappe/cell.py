@@ -81,6 +81,17 @@ def get_shared_meta_app(doc: dict) -> str | None:
 	return frappe.local.module_app[frappe.scrub(doc["module"])]
 
 
+def get_doctype_shared_meta_app(doctype: str) -> str | None:
+	"""The app whose shared rows hold this DocType, or None for a site row."""
+	from frappe.database.postgres.tenancy import SHARED_TENANT_PREFIX
+
+	if not has_shared_meta():
+		return None
+	tenants = frappe.db.sql('SELECT tenant FROM "tabDocType" WHERE name = %s', (doctype,), pluck=True)
+	shared = [tenant for tenant in tenants if tenant.startswith(SHARED_TENANT_PREFIX)]
+	return shared[0].removeprefix(SHARED_TENANT_PREFIX) if shared else None
+
+
 @contextmanager
 def shared_meta(app: str):
 	"""On the owner connection, read and write the app's shared rows in meta tables. Other tables keep
