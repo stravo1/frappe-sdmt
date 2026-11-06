@@ -14,6 +14,7 @@ from psycopg.types.string import TextLoader
 import frappe
 from frappe.cell import is_multitenant
 from frappe.database.database import CREATE_OR_DROP, DDL_QUERY_TYPES, Database
+from frappe.database.postgres.custom_values import CUSTOM_COLUMN
 from frappe.database.postgres.schema import PostgresTable
 from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
 from frappe.database.postgres.tenancy import TENANT_COLUMN, TENANT_SETTING, get_site_schema
@@ -145,6 +146,8 @@ PG_TRANSFORM_PATTERN = re.compile(
 	flags=re.DOTALL | re.VERBOSE,
 )
 # tables from framework_postgres.sql, which every site of a cell has from the start
+# columns that a cell adds to tables, which documents and queries never name
+CELL_COLUMNS = frozenset((TENANT_COLUMN, CUSTOM_COLUMN))
 CORE_TABLES = frozenset(
 	(
 		"tabDocField",
@@ -630,7 +633,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		)
 		if is_multitenant():
 			# the cell owns the tenant column; documents and queries never set or read it
-			columns = [column for column in columns if column != TENANT_COLUMN]
+			columns = [column for column in columns if column not in CELL_COLUMNS]
 
 		frappe.client_cache.set_value(key, columns)
 
@@ -1046,7 +1049,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		)
 		if is_multitenant():
 			# the cell owns the tenant column, as in get_db_table_columns
-			columns = [column for column in columns if column.name != TENANT_COLUMN]
+			columns = [column for column in columns if column.name not in CELL_COLUMNS]
 		return columns
 
 	def get_column_type(self, doctype, column):

@@ -49,9 +49,12 @@ class Base:
 
 	@staticmethod
 	def DocType(table_name: str, *args, **kwargs) -> Table:
+		from frappe.database.postgres.custom_values import CustomValueTable, get_custom_value_fields
+
 		Base.validate_doctype(table_name)
-		table_name = get_table_name(table_name)
-		return Table(table_name, *args, **kwargs)
+		if get_custom_value_fields(table_name):
+			return CustomValueTable(get_table_name(table_name), table_name, *args, **kwargs)
+		return Table(get_table_name(table_name), *args, **kwargs)
 
 	@classmethod
 	def into(cls, table, *args, **kwargs) -> QueryBuilder:

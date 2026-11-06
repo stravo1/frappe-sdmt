@@ -1,6 +1,7 @@
 import re
 
 import frappe
+from frappe.database.postgres.custom_values import CUSTOM_COLUMN
 
 TENANT_COLUMN = "tenant"
 TENANT_SETTING = "frappe.tenant"
@@ -30,6 +31,7 @@ class TenantTable:
 
 	def ensure(self):
 		self.add_tenant_column()
+		self.add_custom_column()
 		self.prefix_primary_key()
 		self.prefix_unique_constraints()
 		self.prefix_unique_indexes()
@@ -43,6 +45,31 @@ class TenantTable:
 		frappe.db.sql(
 			f"ALTER TABLE {self.quoted_name} ALTER COLUMN {TENANT_COLUMN} SET DEFAULT {TENANT_EXPRESSION}, "
 			f"ALTER COLUMN {TENANT_COLUMN} SET NOT NULL"
+		)
+
+	def add_custom_column(self):
+		"""Custom Fields of a shared table are keys in `_custom`. A site schema table has real columns."""
+		if self.is_in_site_schema or self.has_column(CUSTOM_COLUMN):
+			return
+		frappe.db.sql(
+			f"ALTER TABLE {self.quoted_name} ADD COLUMN IF NOT EXISTS {CUSTOM_COLUMN} jsonb NOT NULL DEFAULT '{{}}'"
+		)
+
+	@property
+	def is_in_site_schema(self) -> bool:
+		return bool(
+			frappe.db.sql(
+				"SELECT 1 FROM pg_class WHERE oid = to_regclass(%s) AND relnamespace::regnamespace::text LIKE %s",
+				(self.quoted_name, SITE_SCHEMA_PREFIX.replace("_", "\\_") + "%"),
+			)
+		)
+
+	def has_column(self, column: str) -> bool:
+		return bool(
+			frappe.db.sql(
+				"SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(%s) AND attname = %s AND NOT attisdropped",
+				(self.quoted_name, column),
+			)
 		)
 
 	def prefix_primary_key(self):

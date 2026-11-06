@@ -106,9 +106,14 @@ DUPLICATE_KEY_PATTERN = re.compile(r"Key \((?:tenant, )?(.+?)\)=")
 
 class SharedTableMeta(Meta):
 	"""A standard DocType as its app defines it. In a cell all sites share its table, so one site's
-	Property Setters must not change the columns, and each site's migrate must build the same table."""
+	Property Setters and Custom Fields must not change the columns, and each site's migrate must build
+	the same table."""
 
 	def apply_property_setters(self):
+		pass
+
+	def add_custom_fields(self):
+		# a cell keeps a standard DocType's Custom Fields in the `_custom` column
 		pass
 
 

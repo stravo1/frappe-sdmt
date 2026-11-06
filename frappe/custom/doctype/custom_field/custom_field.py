@@ -5,8 +5,10 @@ import json
 
 import frappe
 from frappe import _
+from frappe.cell import is_multitenant
 from frappe.custom.doctype.property_setter.property_setter import delete_property_setter
 from frappe.database import savepoint
+from frappe.database.postgres.custom_values import get_custom_value_fields, rename_custom_value
 from frappe.model import core_doctypes_list
 from frappe.model.docfield import supports_translation
 from frappe.model.document import Document
@@ -219,6 +221,14 @@ class CustomField(Document):
 			self.translatable = 0
 
 		check_fieldname_conflicts(self)
+		self.validate_unique_in_cell()
+
+	def validate_unique_in_cell(self):
+		"""A cell keeps a standard DocType's Custom Fields in a JSONB column, which has no unique index."""
+		if self.unique and is_multitenant() and not frappe.get_meta(self.dt).custom:
+			frappe.throw(
+				_("In a cell, a Custom Field on the standard DocType {0} cannot be unique").format(self.dt)
+			)
 
 	def on_update(self):
 		# validate field
@@ -432,6 +442,8 @@ def rename_fieldname(custom_field: str, fieldname: str):
 
 	if frappe.db.has_column(field.dt, old_fieldname):
 		frappe.db.rename_column(parent_doctype, old_fieldname, new_fieldname)
+	elif old_fieldname in get_custom_value_fields(parent_doctype):
+		rename_custom_value(parent_doctype, old_fieldname, new_fieldname)
 
 	# Update in DB after alter column is successful, alter column will implicitly commit, so it's
 	# best to commit change on field too to avoid any possible mismatch between two.

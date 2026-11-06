@@ -13,6 +13,7 @@ from frappe import _
 from frappe.boot import get_additional_filters_from_hooks
 from frappe.cell import is_multitenant
 from frappe.database.operator_map import NESTED_SET_OPERATORS, OPERATOR_MAP, func_is
+from frappe.database.postgres.custom_values import CustomValueTable, get_custom_value_fields
 from frappe.database.postgres.tenancy import TENANT_COLUMN
 from frappe.database.utils import (
 	DefaultOrderBy,
@@ -415,6 +416,13 @@ class Engine:
 
 		if self.apply_permissions:
 			self.fields = self.apply_field_permissions()
+
+		# in a cell `*` would return the `_custom` column, not the Custom Fields inside it
+		self.fields = [
+			column
+			for field in self.fields
+			for column in (self._get_star_fields(field) if self._is_custom_value_star(field) else [field])
+		]
 
 		# Track field aliases for use in group_by/order_by
 		for field in self.fields:
@@ -1432,9 +1440,14 @@ class Engine:
 			)
 		return is_order_by_in_select(order_by, selected_fields, selected_field_count)
 
+	def _is_custom_value_star(self, field) -> bool:
+		return isinstance(field, Star) and isinstance(field.table or self.table, CustomValueTable)
+
 	def _get_star_fields(self, star: Star) -> list[Field]:
 		table = star.table if star.table is not None else self.table
-		columns = frappe.db.get_table_columns(get_doctype_name(table.get_table_name()))
+		doctype = get_doctype_name(table.get_table_name())
+		# in a cell a standard DocType's Custom Fields are keys in `_custom`, not columns
+		columns = [*frappe.db.get_table_columns(doctype), *get_custom_value_fields(doctype)]
 		return [table[column] for column in columns]
 
 	def _apply_default_order_by(self):

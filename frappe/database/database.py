@@ -19,6 +19,7 @@ from pypika.queries import QueryBuilder, Table
 import frappe
 import frappe.defaults
 from frappe import _, _dict
+from frappe.database.postgres.custom_values import CUSTOM_COLUMN, CustomValuesUpdate, get_custom_value_fields
 from frappe.database.utils import (
 	DefaultOrderBy,
 	EmptyQueryValues,
@@ -1071,8 +1072,14 @@ class Database:
 			# No way to guess which documents are modified, clear all of them
 			frappe.clear_document_cache(dt)
 
+		custom_fields = get_custom_value_fields(dt)
+		custom_values = {
+			column: to_update.pop(column) for column in list(to_update) if column in custom_fields
+		}
 		for column, value in to_update.items():
 			query = query.set(column, value)
+		if custom_values:
+			query = query.set(CUSTOM_COLUMN, CustomValuesUpdate(custom_values))
 
 		self._run_query(query, debug=debug)
 

@@ -36,6 +36,12 @@ from frappe import _, _dict, is_whitelisted, msgprint
 from frappe.automation_engine.dispatch import run_automations
 from frappe.core.doctype.file.utils import relink_mismatched_files
 from frappe.core.doctype.server_script.server_script_utils import run_server_script_for_doc_event
+from frappe.database.postgres.custom_values import (
+	CUSTOM_COLUMN,
+	get_custom_value_fields,
+	pack_custom_values,
+	unpack_custom_values,
+)
 from frappe.database.utils import commit_after_response
 from frappe.desk.form.document_follow import _follow_document
 from frappe.integrations.doctype.webhook import run_webhooks
@@ -784,6 +790,9 @@ class Document(_DocumentBase):
 		if d.get("doctype"):
 			self.doctype = d["doctype"]
 
+		if CUSTOM_COLUMN in d:
+			# a row read with SELECT * from a shared table in a cell
+			d = unpack_custom_values(self.doctype, dict(d))
 		self.update(d)
 		self.dont_update_if_missing = []
 
@@ -3169,7 +3178,8 @@ class Document(_DocumentBase):
 			if self.doctype in DOCTYPES_FOR_DOCTYPE:
 				from frappe.model.meta import get_table_columns
 
-				valid = get_table_columns(self.doctype)
+				# Permission Types are Custom Fields of DocPerm, which a cell keeps in `_custom`
+				valid = get_table_columns(self.doctype) + list(get_custom_value_fields(self.doctype))
 			else:
 				valid = self.meta.get_valid_columns()
 
@@ -3320,6 +3330,7 @@ class Document(_DocumentBase):
 			ignore_virtual=True,
 		)
 
+		d = pack_custom_values(self.doctype, d)
 		columns = list(d)
 		try:
 			name = frappe.db.sql(
@@ -3388,6 +3399,7 @@ class Document(_DocumentBase):
 		name = cstr(d["name"])
 		del d["name"]
 
+		d = pack_custom_values(self.doctype, d)
 		columns = list(d)
 
 		try:

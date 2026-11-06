@@ -1,3 +1,4 @@
+import datetime
 import json
 import os
 from unittest import skipUnless
@@ -9,6 +10,7 @@ import frappe
 from frappe.cell import allow_shared_ddl, is_multitenant
 from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.core.doctype.log_settings.log_settings import clear_log_table
+from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 from frappe.database.postgres.database import modify_query
 from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
@@ -214,6 +216,36 @@ class TestCellIsolation(IntegrationTestCase):
 
 		self.assertEqual(frappe.get_meta("ToDo").get_field("priority").default, "High")
 		self.assertEqual(frappe.db.sql(column_default)[0][0], before)
+
+	def add_custom_field(self, fieldtype: str, **properties) -> str:
+		fieldname = f"cell_{frappe.generate_hash(length=8)}"
+		create_custom_field(
+			"ToDo", {"fieldname": fieldname, "label": fieldname, "fieldtype": fieldtype, **properties}
+		)
+		self.addCleanup(lambda: frappe.delete_doc("Custom Field", f"ToDo-{fieldname}") or frappe.db.commit())
+		return fieldname
+
+	def test_custom_fields_of_shared_tables_live_in_jsonb(self):
+		region, due = self.add_custom_field("Data"), self.add_custom_field("Date")
+		todo = frappe.get_doc(
+			doctype="ToDo", description="custom", **{region: "north", due: "2026-01-02"}
+		).insert()
+
+		columns = self.other.execute(
+			"SELECT column_name FROM information_schema.columns WHERE table_name = 'tabToDo'"
+		).fetchall()
+		self.assertNotIn(region, [column for (column,) in columns])
+		self.assertEqual(frappe.get_doc("ToDo", todo.name).get(due), datetime.date(2026, 1, 2))
+		self.assertEqual(frappe.get_all("ToDo", filters={region: "north"}, pluck="name"), [todo.name])
+		self.assertEqual(
+			frappe.get_all("ToDo", filters={"name": todo.name}, fields=["*"])[0][region], "north"
+		)
+		frappe.db.set_value("ToDo", todo.name, region, "south")
+		self.assertEqual(frappe.db.get_value("ToDo", todo.name, [region, "description"]), ("south", "custom"))
+
+	def test_custom_fields_of_shared_tables_cannot_be_unique(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "cannot be unique"):
+			self.add_custom_field("Data", unique=1)
 
 	def test_truncate_empties_only_this_site(self):
 		name = self.insert_other_todo(f"kept-{frappe.generate_hash(length=8)}")
