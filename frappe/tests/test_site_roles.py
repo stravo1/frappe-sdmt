@@ -167,9 +167,10 @@ class TestSiteRoles(IntegrationTestCase):
 				self.assertEqual(self.other.execute("SELECT 1").fetchone(), (1,))
 
 	def test_shared_sequences_cannot_be_changed_on_every_path(self):
-		sequence = frappe.db.sql("SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' LIMIT 1")[
-			0
-		][0]
+		sequence = f"test_shared_{frappe.generate_hash(length=8)}"
+		with allow_shared_ddl():
+			frappe.db.sql(sql.SQL("CREATE SEQUENCE public.{}").format(sql.Identifier(sequence)).as_string())
+		self.addCleanup(self.drop_shared_sequence, sequence)
 		with self.owner_connection() as owner:
 			before = owner.execute(
 				sql.SQL("SELECT last_value, is_called FROM public.{}").format(sql.Identifier(sequence))
@@ -184,6 +185,11 @@ class TestSiteRoles(IntegrationTestCase):
 						)
 					).fetchone()
 				self.assertEqual(after, before)
+
+	def drop_shared_sequence(self, sequence):
+		frappe.db.rollback()
+		with allow_shared_ddl():
+			frappe.db.sql(sql.SQL("DROP SEQUENCE public.{}").format(sql.Identifier(sequence)).as_string())
 
 	def owner_connection(self):
 		config = Cell(frappe.conf.cell).get_config()
