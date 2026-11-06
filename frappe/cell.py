@@ -311,6 +311,8 @@ class Cell:
 
 		frappe.init("", sites_path=self.sites_path)
 		frappe.local.conf.update(config)
+		# a cell has no site to read System Settings for, and new connections ask for its time zone
+		frappe.local.system_settings = frappe._dict(time_zone="UTC")
 		frappe.flags.root_login, frappe.flags.root_password = root_login, root_password
 		try:
 			self.create_database()
