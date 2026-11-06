@@ -4,7 +4,13 @@ from psycopg import sql
 
 import frappe
 from frappe.database.postgres.custom_values import CUSTOM_COLUMN
-from frappe.database.postgres.site_roles import TENANT_FUNCTION, get_cell_owner, get_group_role
+from frappe.database.postgres.site_roles import (
+	SHARED_TENANT_PREFIX,
+	SHARED_TENANTS_FUNCTION,
+	TENANT_FUNCTION,
+	get_cell_owner,
+	get_group_role,
+)
 
 TENANT_COLUMN = "tenant"
 TENANT_SETTING = "frappe.tenant"
@@ -18,8 +24,29 @@ TENANT_EXPRESSION = (
 POLICY_CONDITION = f"{TENANT_COLUMN} = (SELECT {OWNER_TENANT_EXPRESSION})"
 SITE_POLICY_NAME = "site_rows"
 SITE_POLICY_CONDITION = f"{TENANT_COLUMN} = (SELECT {TENANT_FUNCTION}(current_user))"
+# standard DocType rows are stored once for each app, with tenant '@<app>', and the sites of the cell read them
+META_TABLES = frozenset(
+	("tabDocType", "tabDocField", "tabDocPerm", "tabDocType Action", "tabDocType Link", "tabDocType State")
+)
+META_TENANT_SETTING = "frappe.meta_tenant"
+META_TENANT_EXPRESSION = f"NULLIF(current_setting('{META_TENANT_SETTING}'::text, true), ''::text)"
+META_DEFAULT_EXPRESSION = (
+	f"COALESCE({TENANT_FUNCTION}(CURRENT_USER), ({META_TENANT_EXPRESSION})::character varying, "
+	f"({OWNER_TENANT_EXPRESSION})::character varying)"
+)
+# while install and migrate write an app's shared rows, the owner sees only those in meta tables
+META_POLICY_NAME = "meta_isolation"
+META_POLICY_CONDITION = (
+	f"{TENANT_COLUMN} = (SELECT COALESCE({META_TENANT_EXPRESSION}, {OWNER_TENANT_EXPRESSION}))"
+)
+SHARED_POLICY_NAME = "shared_rows"
+SHARED_POLICY_CONDITION = f"{TENANT_COLUMN}::text = ANY ((SELECT {SHARED_TENANTS_FUNCTION}())::text[])"
 INDEX_COLUMNS_PATTERN = re.compile(r"(USING \w+ \()")
 SITE_SCHEMA_PREFIX = "t_"
+
+
+def get_shared_tenant(app: str) -> str:
+	return f"{SHARED_TENANT_PREFIX}{app}"
 
 
 def get_site_schema(tenant: str | None = None) -> str:
@@ -37,6 +64,14 @@ class TenantTable:
 	def quoted_name(self) -> str:
 		return f'"{self.table_name}"'
 
+	@property
+	def is_meta_table(self) -> bool:
+		return self.table_name in META_TABLES
+
+	@property
+	def tenant_default(self) -> str:
+		return META_DEFAULT_EXPRESSION if self.is_meta_table else TENANT_EXPRESSION
+
 	def ensure(self):
 		self.add_tenant_column()
 		self.add_custom_column()
@@ -51,7 +86,7 @@ class TenantTable:
 		# separate steps: ADD COLUMN would evaluate the default once, for existing rows, with no site set
 		frappe.db.sql(f"ALTER TABLE {self.quoted_name} ADD COLUMN IF NOT EXISTS {TENANT_COLUMN} varchar(140)")
 		frappe.db.sql(
-			f"ALTER TABLE {self.quoted_name} ALTER COLUMN {TENANT_COLUMN} SET DEFAULT {TENANT_EXPRESSION}, "
+			f"ALTER TABLE {self.quoted_name} ALTER COLUMN {TENANT_COLUMN} SET DEFAULT {self.tenant_default}, "
 			f"ALTER COLUMN {TENANT_COLUMN} SET NOT NULL"
 		)
 
@@ -108,21 +143,30 @@ class TenantTable:
 			frappe.db.sql(f"ALTER TABLE {self.quoted_name} ENABLE ROW LEVEL SECURITY")
 			frappe.db.sql(f"ALTER TABLE {self.quoted_name} FORCE ROW LEVEL SECURITY")
 		owner = get_cell_owner() if frappe.conf.get("cell") else frappe.db.user
-		if not self.has_policy(POLICY_NAME, owner):
-			frappe.db.sql(f'DROP POLICY IF EXISTS "{POLICY_NAME}" ON {self.quoted_name}')
-			self.create_policy(POLICY_NAME, owner, POLICY_CONDITION)
-		if not self.has_policy(SITE_POLICY_NAME, get_group_role(owner)):
-			self.create_policy(SITE_POLICY_NAME, get_group_role(owner), SITE_POLICY_CONDITION)
+		group = get_group_role(owner)
+		if self.is_meta_table:
+			if self.has_policy(POLICY_NAME):
+				frappe.db.sql(f'DROP POLICY "{POLICY_NAME}" ON {self.quoted_name}')
+			self.ensure_policy(META_POLICY_NAME, [owner], META_POLICY_CONDITION)
+			self.ensure_policy(SHARED_POLICY_NAME, [owner, group], SHARED_POLICY_CONDITION, command="SELECT")
+		else:
+			self.ensure_policy(POLICY_NAME, [owner], POLICY_CONDITION)
+		self.ensure_policy(SITE_POLICY_NAME, [group], SITE_POLICY_CONDITION)
 
-	def create_policy(self, name, role, condition):
+	def ensure_policy(self, name: str, roles: list[str], condition: str, command: str = "ALL"):
+		if self.has_policy(name, roles):
+			return
+		frappe.db.sql(f'DROP POLICY IF EXISTS "{name}" ON {self.quoted_name}')
+		check = sql.SQL("") if command == "SELECT" else sql.SQL(" WITH CHECK ({})").format(sql.SQL(condition))
 		frappe.db.sql(
-			sql.SQL("CREATE POLICY {} ON {} TO {} USING ({}) WITH CHECK ({})")
+			sql.SQL("CREATE POLICY {} ON {} FOR {} TO {} USING ({}){}")
 			.format(
 				sql.Identifier(name),
 				sql.Identifier(self.table_name),
-				sql.Identifier(role),
+				sql.SQL(command),
+				sql.SQL(", ").join(map(sql.Identifier, roles)),
 				sql.SQL(condition),
-				sql.SQL(condition),
+				check,
 			)
 			.as_string()
 		)
@@ -135,7 +179,7 @@ class TenantTable:
 				"""SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 				WHERE a.attrelid = to_regclass(%s) AND a.attname = %s AND a.attnotnull
 				AND pg_get_expr(d.adbin, d.adrelid) = %s""",
-				(self.quoted_name, TENANT_COLUMN, TENANT_EXPRESSION),
+				(self.quoted_name, TENANT_COLUMN, self.tenant_default),
 			)
 		)
 
@@ -148,14 +192,13 @@ class TenantTable:
 			)
 		)
 
-	def has_policy(self, name: str, role: str) -> bool:
-		return bool(
-			frappe.db.sql(
-				"""SELECT 1 FROM pg_policy WHERE polrelid = to_regclass(%s) AND polname = %s
-				AND polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = %s)]""",
-				(self.quoted_name, name, role),
-			)
+	def has_policy(self, name: str, roles: list[str] | None = None) -> bool:
+		policy_roles = frappe.db.sql(
+			"""SELECT ARRAY(SELECT rolname::text FROM pg_roles WHERE oid = ANY(polroles) ORDER BY rolname)
+			FROM pg_policy WHERE polrelid = to_regclass(%s) AND polname = %s""",
+			(self.quoted_name, name),
 		)
+		return bool(policy_roles) and (roles is None or policy_roles[0][0] == sorted(roles))
 
 	def get_constraints(self, kind: str) -> list[tuple[str, list[str]]]:
 		rows = frappe.db.sql(

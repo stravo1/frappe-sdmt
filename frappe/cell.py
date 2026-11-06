@@ -66,6 +66,39 @@ def allow_shared_ddl():
 		frappe.db.commit()
 
 
+def has_shared_meta() -> bool:
+	"""The cell stores standard DocType rows once for each app, not once for each site."""
+	return is_multitenant() and bool(frappe.conf.get("shared_meta"))
+
+
+def get_shared_meta_app(doc: dict) -> str | None:
+	"""The app whose shared rows hold this document from an app file, or None for a site row."""
+	if doc.get("doctype") != "DocType" or doc.get("custom") or not has_shared_meta():
+		return None
+	return frappe.local.module_app[frappe.scrub(doc["module"])]
+
+
+@contextmanager
+def shared_meta(app: str):
+	"""On the owner connection, read and write the app's shared rows in meta tables. Other tables keep
+	the site's rows."""
+	from frappe.database.postgres.tenancy import META_TENANT_SETTING, get_shared_tenant
+
+	with allow_shared_ddl():
+		frappe.db.sql(
+			sql.SQL("SET {} TO {}")
+			.format(sql.SQL(META_TENANT_SETTING), sql.Literal(get_shared_tenant(app)))
+			.as_string()
+		)
+		try:
+			yield
+		except Exception:
+			frappe.db.rollback()
+			raise
+		finally:
+			frappe.db.sql(f"RESET {META_TENANT_SETTING}")
+
+
 def set_site_suspended(suspended: bool):
 	"""Postgres refuses every new connection of a suspended site. Suspending also ends its open sessions."""
 	from frappe.database.postgres.site_roles import set_site_role_login, uses_site_role
@@ -122,7 +155,13 @@ class Cell:
 		if self.exists:
 			raise frappe.ValidationError(f"Cell {self.name} already exists: {self.config_path}")
 
-		config = {"db_type": "postgres", "db_name": db_name, "db_user": db_name, "db_password": db_password}
+		config = {
+			"db_type": "postgres",
+			"db_name": db_name,
+			"db_user": db_name,
+			"db_password": db_password,
+			"shared_meta": 1,
+		}
 		config |= {key: value for key, value in db_settings.items() if value}
 
 		frappe.init("", sites_path=self.sites_path)

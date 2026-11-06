@@ -2187,15 +2187,7 @@ def make_module_and_roles(doc, perm_fieldname="permissions"):
 					m.custom = 1
 				m.insert()
 
-		roles = [p.role for p in doc.get("permissions") or []] + list(AUTOMATIC_ROLES)
-
-		for role in list(set(roles)):
-			if frappe.db.table_exists("Role", cached=False) and not frappe.db.exists("Role", role):
-				r = frappe.new_doc("Role")
-				r.role_name = role
-				r.desk_access = 1
-				r.flags.ignore_mandatory = r.flags.ignore_permissions = True
-				r.insert()
+		make_roles(p.role for p in doc.get("permissions") or [])
 	except frappe.DoesNotExistError:
 		pass
 	except frappe.db.ProgrammingError as e:
@@ -2203,6 +2195,19 @@ def make_module_and_roles(doc, perm_fieldname="permissions"):
 			pass
 		else:
 			raise
+
+
+def make_roles(roles):
+	"""Make the `Role` records that permissions name, and the automatic roles, if already not made."""
+	if not frappe.db.table_exists("Role", cached=False):
+		return
+	for role in set(roles) | set(AUTOMATIC_ROLES):
+		if not frappe.db.exists("Role", role):
+			r = frappe.new_doc("Role")
+			r.role_name = role
+			r.desk_access = 1
+			r.flags.ignore_mandatory = r.flags.ignore_permissions = True
+			r.insert()
 
 
 def check_fieldname_conflicts(docfield):

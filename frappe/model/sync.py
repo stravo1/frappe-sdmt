@@ -10,6 +10,7 @@ import os
 import re
 
 import frappe
+from frappe.cell import has_shared_meta, shared_meta
 from frappe.desk.doctype.desktop_icon.desktop_icon import import_desktop_icon_fixtures
 from frappe.modules.import_file import import_file_by_path
 from frappe.modules.patch_handler import _patch_mode
@@ -161,10 +162,36 @@ def sync_for(app_name, force=0, reset_permissions=False):
 		# print each progress bar on new line
 		print()
 
+	if has_shared_meta():
+		sync_site_rows_of_shared_meta(app_name)
+
 	# The icon grid's fixtures use their own entry point because of the desktop-mode guard: an
 	# Apps-mode site holds no icon rows, shipped or generated, and switching to the grid is what
 	# imports them.
 	import_desktop_icon_fixtures(app_name, force=force)
+
+
+def sync_site_rows_of_shared_meta(app_name):
+	"""Make what `DocType.on_update` makes for each site, for a site that did not write the app's shared rows."""
+	from frappe.core.doctype.doctype.doctype import make_roles
+	from frappe.modules import load_doctype_module
+
+	with shared_meta(app_name):
+		doctypes = frappe.get_all(
+			"DocType",
+			filters={"module": ("in", frappe.get_module_list(app_name)), "custom": 0},
+			fields=["name", "module"],
+		)
+		make_roles(
+			frappe.get_all(
+				"DocPerm", filters={"parent": ("in", [d.name for d in doctypes])}, pluck="role", distinct=True
+			)
+		)
+		for doctype in doctypes:
+			if on_doctype_update := getattr(
+				load_doctype_module(doctype.name, doctype.module), "on_doctype_update", None
+			):
+				on_doctype_update()
 
 
 def get_doc_files(files, start_path, doctypes=None):

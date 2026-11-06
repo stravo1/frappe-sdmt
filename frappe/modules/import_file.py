@@ -2,10 +2,12 @@
 # License: MIT. See LICENSE
 import hashlib
 import os
+from contextlib import nullcontext
 
 import orjson
 
 import frappe
+from frappe.cell import get_shared_meta_app, shared_meta
 from frappe.model.document import get_controller
 from frappe.modules import get_module_path, scrub_dt_dn
 from frappe.query_builder import DocType
@@ -120,62 +122,63 @@ def import_file_by_path(
 			docs = [docs]
 
 		for doc in docs:
-			# modified timestamp in db, none if doctype's first import
-			db_modified_timestamp = frappe.db.get_value(doc["doctype"], doc["name"], "modified")
-			is_db_timestamp_latest = db_modified_timestamp and (
-				get_datetime(doc.get("modified")) <= get_datetime(db_modified_timestamp)
-			)
+			with shared_meta(app) if (app := get_shared_meta_app(doc)) else nullcontext():
+				# modified timestamp in db, none if doctype's first import
+				db_modified_timestamp = frappe.db.get_value(doc["doctype"], doc["name"], "modified")
+				is_db_timestamp_latest = db_modified_timestamp and (
+					get_datetime(doc.get("modified")) <= get_datetime(db_modified_timestamp)
+				)
 
-			# board names are global, so an app's board never replaces a site's own
-			if (
-				not force
-				and doc["doctype"] == "Kanban Board"
-				and db_modified_timestamp
-				and frappe.db.get_value("Kanban Board", doc["name"], "is_standard") != "Yes"
-			):
-				print(f"Skipping {path}: a Kanban Board named {doc['name']} already exists on this site")
-				continue
+				# board names are global, so an app's board never replaces a site's own
+				if (
+					not force
+					and doc["doctype"] == "Kanban Board"
+					and db_modified_timestamp
+					and frappe.db.get_value("Kanban Board", doc["name"], "is_standard") != "Yes"
+				):
+					print(f"Skipping {path}: a Kanban Board named {doc['name']} already exists on this site")
+					continue
 
-			if not force and db_modified_timestamp:
-				stored_hash = None
+				if not force and db_modified_timestamp:
+					stored_hash = None
+					if doc["doctype"] == "DocType":
+						try:
+							stored_hash = frappe.db.get_value(doc["doctype"], doc["name"], "migration_hash")
+						except Exception:
+							pass
+
+					# if hash exists and is equal no need to update
+					if stored_hash and stored_hash == calculated_hash:
+						continue
+
+					# if hash doesn't exist, check if db timestamp is same as json timestamp, add hash if from doctype
+					if is_db_timestamp_latest and doc["doctype"] != "DocType":
+						continue
+
+				import_doc(
+					docdict=doc,
+					data_import=data_import,
+					pre_process=pre_process,
+					ignore_version=ignore_version,
+					reset_permissions=reset_permissions,
+					path=path,
+				)
+				imported = True
+
 				if doc["doctype"] == "DocType":
-					try:
-						stored_hash = frappe.db.get_value(doc["doctype"], doc["name"], "migration_hash")
-					except Exception:
-						pass
+					doctype_table = DocType("DocType")
+					frappe.qb.update(doctype_table).set(doctype_table.migration_hash, calculated_hash).where(
+						doctype_table.name == doc["name"]
+					).run()
 
-				# if hash exists and is equal no need to update
-				if stored_hash and stored_hash == calculated_hash:
-					continue
+				new_modified_timestamp = doc.get("modified")
 
-				# if hash doesn't exist, check if db timestamp is same as json timestamp, add hash if from doctype
-				if is_db_timestamp_latest and doc["doctype"] != "DocType":
-					continue
+				# if db timestamp is newer, hash must have changed, must update db timestamp
+				if is_db_timestamp_latest and doc["doctype"] == "DocType" and not data_import:
+					new_modified_timestamp = now()
 
-			import_doc(
-				docdict=doc,
-				data_import=data_import,
-				pre_process=pre_process,
-				ignore_version=ignore_version,
-				reset_permissions=reset_permissions,
-				path=path,
-			)
-			imported = True
-
-			if doc["doctype"] == "DocType":
-				doctype_table = DocType("DocType")
-				frappe.qb.update(doctype_table).set(doctype_table.migration_hash, calculated_hash).where(
-					doctype_table.name == doc["name"]
-				).run()
-
-			new_modified_timestamp = doc.get("modified")
-
-			# if db timestamp is newer, hash must have changed, must update db timestamp
-			if is_db_timestamp_latest and doc["doctype"] == "DocType" and not data_import:
-				new_modified_timestamp = now()
-
-			if new_modified_timestamp:
-				update_modified(new_modified_timestamp, doc)
+				if new_modified_timestamp:
+					update_modified(new_modified_timestamp, doc)
 
 	return imported
 
