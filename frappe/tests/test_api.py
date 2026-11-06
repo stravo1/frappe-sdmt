@@ -73,7 +73,7 @@ class ThreadWithReturnValue(Thread):
 
 	def run(self):
 		if self._target is not None:
-			with patch("frappe.app.get_site_name", return_value=self.site):
+			with patch("frappe.app.get_site_for_host", return_value=self.site):
 				header_patch = patch("frappe.get_request_header", new=patch_request_header)
 				if authorization_token:
 					header_patch.start()
