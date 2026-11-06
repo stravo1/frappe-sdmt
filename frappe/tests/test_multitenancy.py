@@ -181,12 +181,11 @@ class TestCellIsolation(IntegrationTestCase):
 
 	def test_custom_doctype_lives_in_the_site_schema(self):
 		doctype = new_doctype(autoname="autoincrement").insert()
-		table, sequence = f"tab{doctype.name}", f"{frappe.scrub(doctype.name)}_id_seq"
-		self.addCleanup(self.drop_site_objects, table, sequence)
+		table = f"tab{doctype.name}"
+		self.addCleanup(self.drop_site_table, table)
 		self.addCleanup(frappe.delete_doc, "DocType", doctype.name, force=True)
 
 		self.assertEqual(frappe.db.get_table_schema(table), get_site_schema())
-		self.assertTrue(frappe.db.sql("SELECT to_regclass(%s)", (f'"{get_site_schema()}".{sequence}',))[0][0])
 		self.assertTrue(frappe.db.table_exists(doctype.name))
 		self.assertIn("some_fieldname", frappe.db.get_table_columns(doctype.name))
 		todo = frappe.get_doc(doctype=doctype.name, some_fieldname="kept").insert()
@@ -194,21 +193,47 @@ class TestCellIsolation(IntegrationTestCase):
 		shared = self.other.execute("SELECT to_regclass(%s)", (f'public."{table}"',)).fetchone()[0]
 		self.assertIsNone(shared)
 
-	def test_switching_a_custom_doctype_to_autoincrement_keeps_the_sequence_in_the_site_schema(self):
+	def test_autoincrement_names_need_no_sequence(self):
 		doctype = new_doctype().insert()
-		table, sequence = f"tab{doctype.name}", f"{frappe.scrub(doctype.name)}_id_seq"
-		self.addCleanup(self.drop_site_objects, table, sequence)
+		self.addCleanup(self.drop_site_table, f"tab{doctype.name}")
 		self.addCleanup(frappe.delete_doc, "DocType", doctype.name, force=True)
-
 		doctype.autoname = "autoincrement"
 		doctype.save()
 
-		self.assertTrue(frappe.db.sql("SELECT to_regclass(%s)", (f'"{get_site_schema()}".{sequence}',))[0][0])
-		self.assertIsNone(frappe.db.sql("SELECT to_regclass(%s)", (f"public.{sequence}",))[0][0])
+		names = [frappe.get_doc(doctype=doctype.name).insert().name for _ in range(2)]
+		self.assertEqual(names, [1, 2])
+		sequence = f"{frappe.scrub(doctype.name)}_id_seq"
+		self.assertFalse(frappe.db.sql("SELECT 1 FROM pg_class WHERE relname = %s", (sequence,)))
 
-	def drop_site_objects(self, table: str, sequence: str):
+	def test_autoincrement_counters_are_separate_for_each_site(self):
+		doctype, counter = "Web Form List Column", "web_form_list_column_id_seq"
+		self.other.execute(
+			"""INSERT INTO "tabSeries" (name, current) VALUES (%s, 1000)
+			ON CONFLICT (tenant, name) DO UPDATE SET current = 1000""",
+			(counter,),
+		)
+		self.addCleanup(self.other.execute, 'DELETE FROM "tabSeries" WHERE name = %s', (counter,))
+
+		first = frappe.db.get_next_sequence_val(doctype)
+		self.assertEqual(frappe.db.get_next_sequence_val(doctype), first + 1)
+		self.assertLess(first, 1000)
+		other = self.other.execute('SELECT current FROM "tabSeries" WHERE name = %s', (counter,))
+		self.assertEqual(other.fetchone()[0], 1000)
+		frappe.db.rollback()
+
+	def test_autoincrement_counter_starts_after_the_highest_name(self):
+		doctype = new_doctype(autoname="autoincrement").insert()
+		self.addCleanup(self.drop_site_table, f"tab{doctype.name}")
+		self.addCleanup(frappe.delete_doc, "DocType", doctype.name, force=True)
+		frappe.get_doc(doctype=doctype.name).insert()
+		frappe.db.delete("Series", {"name": f"{frappe.scrub(doctype.name)}_id_seq"})
+
+		self.assertEqual(frappe.get_doc(doctype=doctype.name).insert().name, 2)
+		frappe.db.set_next_sequence_val(doctype.name, 50, is_val_used=True)
+		self.assertEqual(frappe.get_doc(doctype=doctype.name).insert().name, 51)
+
+	def drop_site_table(self, table: str):
 		frappe.db.sql_ddl(f'DROP TABLE IF EXISTS "{get_site_schema()}"."{table}"')
-		frappe.db.sql_ddl(f'DROP SEQUENCE IF EXISTS "{get_site_schema()}".{sequence}')
 
 	def test_cell_refuses_standard_doctypes_and_shared_names(self):
 		with self.assertRaisesRegex(frappe.ValidationError, "only install-app and migrate"):

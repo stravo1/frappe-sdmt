@@ -1,4 +1,5 @@
 from frappe import db, scrub
+from frappe.cell import is_multitenant
 
 # NOTE:
 # FOR MARIADB - using no cache - as during backup, if the sequence was used in anyform,
@@ -23,17 +24,6 @@ SEQUENCE_CACHE = 0
 # self-seeds from existing rows, so no separate sequence object needs to be
 # created when a table is set up.
 SQLITE_SEQUENCE_TABLE = "__frappe_sqlite_sequences"
-
-
-def get_sequence_schema(doctype_name: str) -> str | None:
-	"""In a cell a custom DocType's sequence goes in the site schema, next to its table. Others use search_path."""
-	from frappe.cell import is_multitenant
-
-	if not is_multitenant() or not db.get_value("DocType", doctype_name, "custom"):
-		return None
-	from frappe.database.postgres.tenancy import get_site_schema
-
-	return get_site_schema()
 
 
 def create_sequence(
@@ -81,13 +71,15 @@ def create_sequence(
 		)
 		return sequence_name
 
+	if is_multitenant():
+		return sequence_name
+
 	query = "create sequence" if not temporary else "create temporary sequence"
 
 	if check_not_exists:
 		query += " if not exists"
 
-	schema = get_sequence_schema(doctype_name)
-	query += f' "{schema}".{sequence_name}' if schema else f" {sequence_name}"
+	query += f" {sequence_name}"
 
 	if increment_by:
 		# default is 1
@@ -128,6 +120,11 @@ def get_next_val(doctype_name: str, slug: str = "_id_seq") -> int:
 
 	sequence_name = scrub(f"{doctype_name}{slug}")
 
+	if is_multitenant():
+		from frappe.database.postgres.counters import get_next_counter
+
+		return get_next_counter(doctype_name, sequence_name)
+
 	if db.db_type == "postgres":
 		sequence_name = f"'\"{sequence_name}\"'"
 	elif db.db_type == "mariadb":
@@ -159,6 +156,12 @@ def set_next_val(
 		)
 		return
 
+	if is_multitenant():
+		from frappe.database.postgres.counters import set_counter
+
+		set_counter(scrub(doctype_name + slug), next_val if is_val_used else next_val - 1)
+		return
+
 	is_val_used = "false" if not is_val_used else "true"
 
 	db.multisql(
@@ -174,7 +177,7 @@ def create_missing_sequences() -> list[str]:
 	import frappe
 	from frappe.query_builder.functions import Max
 
-	if db.db_type == "sqlite":
+	if db.db_type == "sqlite" or is_multitenant():
 		return []
 
 	doctypes = frappe.get_all(

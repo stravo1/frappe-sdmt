@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import frappe
 import frappe.permissions
 from frappe import _, bold, scrub
+from frappe.cell import is_multitenant
 from frappe.model.document import Document
 from frappe.model.dynamic_links import get_dynamic_link_map
 from frappe.model.naming import is_autoincremented, validate_name
@@ -657,7 +658,11 @@ def update_parenttype_values(old: str, new: str):
 def update_sequence_name(old: str, new: str, slug: str = "_id_seq"):
 	old_sequence_name = scrub(old + slug)
 	new_sequence_name = scrub(new + slug)
-	if frappe.db.db_type == "mariadb":
+	if is_multitenant():
+		from frappe.database.postgres.counters import rename_counter
+
+		rename_counter(old_sequence_name, new_sequence_name)
+	elif frappe.db.db_type == "mariadb":
 		frappe.db.sql_ddl(f"RENAME TABLE `{old_sequence_name}` TO `{new_sequence_name}`")
 	else:
 		frappe.db.sql_ddl(f'ALTER SEQUENCE "{old_sequence_name}" RENAME TO "{new_sequence_name}"')
