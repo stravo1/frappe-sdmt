@@ -62,7 +62,13 @@ class CustomValueField(Field):
 		if self.table and (with_namespace or self.table.alias):
 			column = f"{format_quotes(self.table.get_table_name(), quote_char)}.{column}"
 		key = self.name.replace("'", "''")
-		sql = f"CAST({column}->>'{key}' AS {self.definition})"
+		value = f"({column}->>'{key}')"
+		# ->> gives text: a cast to varchar or text only hides the expression from an index on it
+		sql = (
+			value
+			if self.definition.startswith(("varchar", "text", "longtext"))
+			else f"CAST({value} AS {self.definition})"
+		)
 		if with_alias:
 			return format_alias_sql(sql, self.alias or self.name, quote_char=quote_char, **kwargs)
 		return sql
