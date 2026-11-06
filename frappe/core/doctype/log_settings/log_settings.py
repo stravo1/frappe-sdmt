@@ -5,6 +5,7 @@ from typing import Protocol, runtime_checkable
 
 import frappe
 from frappe import _
+from frappe.cell import is_multitenant
 from frappe.model.document import Document, get_controller
 from frappe.query_builder import Table
 from frappe.utils import add_days, cint, now_datetime
@@ -183,7 +184,8 @@ def clear_log_table(doctype, days=90):
 	)
 
 	try:
-		if frappe.db.db_type == "sqlite":
+		# in a cell the copy would hold only this site's rows, and the swap would drop the other sites' rows
+		if frappe.db.db_type == "sqlite" or is_multitenant():
 			frappe.db.delete(doctype, {"creation": ("<=", cutoff)})
 		elif frappe.db.db_type == "postgres":
 			frappe.db.sql_ddl(f'CREATE TABLE "{temporary}" (LIKE "{original}" INCLUDING ALL)')
@@ -201,7 +203,7 @@ def clear_log_table(doctype, days=90):
 		frappe.db.sql_ddl(f"DROP TABLE IF EXISTS `{temporary}`")
 		raise
 	else:
-		if frappe.db.db_type != "sqlite":
+		if frappe.db.db_type != "sqlite" and not is_multitenant():
 			frappe.db.sql_ddl(f"DROP TABLE `{backup}`")
 		# Each cleanup is a durable unit of progress and releases locks before the next log table.
 		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit

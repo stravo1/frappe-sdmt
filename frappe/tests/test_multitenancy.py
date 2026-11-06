@@ -6,10 +6,13 @@ import psycopg
 from psycopg import sql
 
 import frappe
-from frappe.cell import is_multitenant
+from frappe.cell import allow_shared_ddl, is_multitenant
+from frappe.core.doctype.log_settings.log_settings import clear_log_table
 from frappe.database.postgres.database import modify_query
+from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
 from frappe.database.postgres.tenancy import TENANT_SETTING
 from frappe.tests import IntegrationTestCase
+from frappe.utils import add_days, now_datetime
 from frappe.utils.safe_exec import safe_exec
 
 
@@ -128,6 +131,39 @@ class TestCellIsolation(IntegrationTestCase):
 		self.assertEqual(
 			frappe.db.sql(f"select current_setting('{TENANT_SETTING}')")[0][0], frappe.conf.tenant
 		)
+
+	def test_shared_tables_change_only_in_install_and_migrate(self):
+		change = 'COMMENT ON TABLE "tabToDo" IS NULL'
+		frappe.db.sql(f"SET {GUARD_SETTING} TO 'refuse'")
+		frappe.db.commit()
+		self.addCleanup(frappe.db.sql, f"SET {GUARD_SETTING} TO '{get_guard_mode(frappe.conf)}'")
+
+		with self.assertRaisesRegex(psycopg.errors.RaiseException, "only in install-app and migrate"):
+			frappe.db.sql(change)
+		frappe.db.rollback()
+
+		with allow_shared_ddl():
+			frappe.db.sql(change)
+		frappe.db.rollback()
+
+	def test_clearing_a_log_table_keeps_other_sites_rows(self):
+		insert = 'INSERT INTO "tabScheduled Job Log" (name, creation, modified) VALUES (%s, %s, %s)'
+		old = add_days(now_datetime(), -30)
+		other_name, own_name = (f"{owner}-log-{frappe.generate_hash(length=8)}" for owner in ("other", "own"))
+		self.other.execute(insert, (other_name, old, old))
+		self.addCleanup(
+			self.other.execute, 'DELETE FROM "tabScheduled Job Log" WHERE name = %s', (other_name,)
+		)
+		frappe.db.sql(insert, (own_name, old, old))
+		frappe.db.commit()
+
+		clear_log_table("Scheduled Job Log", days=7)
+
+		self.assertFalse(frappe.db.exists("Scheduled Job Log", own_name))
+		other_rows = self.other.execute(
+			'SELECT count(*) FROM "tabScheduled Job Log" WHERE name = %s', (other_name,)
+		)
+		self.assertEqual(other_rows.fetchone()[0], 1)
 
 	def test_truncate_empties_only_this_site(self):
 		name = self.insert_other_todo(f"kept-{frappe.generate_hash(length=8)}")

@@ -17,6 +17,7 @@ from semantic_version import Version
 
 import frappe
 from frappe import _
+from frappe.cell import allow_shared_ddl, assert_not_multitenant
 from frappe.defaults import _clear_cache
 from frappe.utils import cint, comma_and, is_git_url
 from frappe.utils.dashboard import sync_dashboards
@@ -313,6 +314,7 @@ def is_required_by(app_name: str, dependent_app: str) -> bool:
 	)
 
 
+@allow_shared_ddl()
 def install_app(name, verbose=False, set_as_patched=True, force=False):
 	from frappe.core.doctype.scheduled_job_type.scheduled_job_type import sync_jobs
 	from frappe.model.sync import sync_for
@@ -569,6 +571,8 @@ def reapply_disabled_app_state():
 def remove_app(app_name, dry_run=False, yes=False, no_backup=False, force=False):
 	"""Remove app and all linked to the app's module with the app from a site."""
 
+	# it drops the app's tables, which the other sites of a cell share
+	assert_not_multitenant(f"remove app {app_name}")
 	site = frappe.local.site
 	app_hooks = frappe.get_hooks(app_name=app_name)
 

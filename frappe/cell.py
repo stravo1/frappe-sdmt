@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import contextmanager
 
 import frappe
 
@@ -12,6 +13,25 @@ def is_multitenant() -> bool:
 	"""True when the current site lives in a cell: one Postgres database shared by many sites."""
 	conf = getattr(frappe.local, "conf", None)
 	return bool(conf and conf.get("cell"))
+
+
+@contextmanager
+def allow_shared_ddl():
+	"""Let install-app and migrate change the shared tables of a cell. Elsewhere the guard warns or refuses."""
+	from frappe.database.postgres.shared_ddl_guard import ALLOW_SETTING
+
+	# nested calls, such as install_app for a required app, keep the outer setting
+	if not is_multitenant() or frappe.flags.in_shared_ddl:
+		yield
+		return
+	frappe.flags.in_shared_ddl = True
+	frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
+	try:
+		yield
+	finally:
+		frappe.flags.in_shared_ddl = False
+	# not after an error: the transaction is aborted, and the command ends the session
+	frappe.db.sql(f"RESET {ALLOW_SETTING}")
 
 
 def assert_not_multitenant(action: str):
@@ -69,7 +89,6 @@ class Cell:
 		from frappe.database.postgres.tenancy import ensure_tenant_tables
 
 		setup_database()
-		self.revoke_set_config()
 		frappe.connect(set_admin_as_user=False)
 		import_db_from_sql()
 		frappe.connect(set_admin_as_user=False)
@@ -82,11 +101,13 @@ class Cell:
 		)
 		ensure_tenant_tables()
 		frappe.db.commit()
+		self.secure_database()
 
-	def revoke_set_config(self):
-		"""Stop SQL from changing frappe.tenant: Frappe sets it with a SET statement, which site SQL cannot run.
-		Only a superuser can revoke a function of pg_catalog."""
+	def secure_database(self):
+		"""Steps that only a superuser can do: revoke set_config, so SQL cannot change frappe.tenant (Frappe
+		sets it with SET, which site SQL cannot run), and add the guard against runtime DDL on shared tables."""
 		from frappe.database import get_db
+		from frappe.database.postgres.shared_ddl_guard import install_shared_ddl_guard
 
 		root_db = get_db(
 			socket=frappe.conf.db_socket,
@@ -98,6 +119,7 @@ class Cell:
 		)
 		try:
 			root_db.sql(f"REVOKE EXECUTE ON FUNCTION {SET_CONFIG_FUNCTION} FROM PUBLIC")
+			install_shared_ddl_guard(root_db)
 			root_db.commit()
 		finally:
 			root_db.close()

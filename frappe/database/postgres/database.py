@@ -15,6 +15,7 @@ import frappe
 from frappe.cell import is_multitenant
 from frappe.database.database import CREATE_OR_DROP, DDL_QUERY_TYPES, Database
 from frappe.database.postgres.schema import PostgresTable
+from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
 from frappe.database.postgres.tenancy import TENANT_COLUMN, TENANT_SETTING
 from frappe.database.utils import EmptyQueryValues, convert_backtick_identifiers, get_query_type
 from frappe.utils import cstr, get_table_name
@@ -425,7 +426,14 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		if tenant := frappe.conf.get("tenant"):
 			# row-level security policies of a cell read this for the whole session. A cell revokes
 			# set_config, and frappe.db.sql runs one statement only, so site SQL cannot change it.
-			conn.execute(sql.SQL("SET {} TO {}").format(sql.SQL(TENANT_SETTING), sql.Literal(tenant)))
+			conn.execute(
+				sql.SQL("SET {} TO {}; SET {} TO {}").format(
+					sql.SQL(TENANT_SETTING),
+					sql.Literal(tenant),
+					sql.SQL(GUARD_SETTING),
+					sql.Literal(get_guard_mode(frappe.conf)),
+				)
+			)
 		# on its own: sent together, the settings would join the transaction and its rollback
 		if not self.autocommit:
 			conn.execute("START TRANSACTION")

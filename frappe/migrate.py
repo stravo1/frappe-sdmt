@@ -17,6 +17,7 @@ import frappe.model.sync
 import frappe.modules.patch_handler
 import frappe.translate
 from frappe.app_state import clear_cache_after_maintenance
+from frappe.cell import allow_shared_ddl
 from frappe.core.doctype.language.language import sync_languages
 from frappe.core.doctype.navbar_settings.navbar_settings import sync_standard_items
 from frappe.core.doctype.scheduled_job_type.scheduled_job_type import sync_jobs
@@ -289,9 +290,10 @@ class SiteMigration:
 		with filelock("bench_migrate", timeout=1):
 			self.setUp()
 			try:
-				self.pre_schema_updates()
-				self.run_schema_updates()
-				self.post_schema_updates()
+				with allow_shared_ddl():
+					self.pre_schema_updates()
+					self.run_schema_updates()
+					self.post_schema_updates()
 			finally:
 				self.tearDown()
 				frappe.destroy()
