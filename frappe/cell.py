@@ -95,6 +95,8 @@ class Cell:
 		frappe.db.create_auth_table()
 		frappe.db.create_global_search_table()
 		frappe.db.create_user_settings_table()
+		# trigram indexes need it, and creating it later would change the shared schema at runtime
+		frappe.db.sql("CREATE EXTENSION IF NOT EXISTS pg_trgm")
 		frappe.db.sql(
 			f'CREATE TABLE IF NOT EXISTS "{REGISTRY_TABLE}" '
 			"(name varchar(140) PRIMARY KEY, creation timestamp(6) DEFAULT now())"

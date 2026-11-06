@@ -10,6 +10,12 @@ TENANT_EXPRESSION = f"current_setting('{TENANT_SETTING}')"
 # as a subquery the setting is read once for each query, not once for each row a scan filters
 POLICY_CONDITION = f"{TENANT_COLUMN} = (SELECT {TENANT_EXPRESSION})"
 INDEX_COLUMNS_PATTERN = re.compile(r"(USING \w+ \()")
+SITE_SCHEMA_PREFIX = "t_"
+
+
+def get_site_schema() -> str:
+	"""The schema for the current site's custom DocType tables. `search_path` puts it after `public`."""
+	return f"{SITE_SCHEMA_PREFIX}{frappe.conf.tenant}"
 
 
 class TenantTable:
@@ -97,8 +103,8 @@ class TenantTable:
 	def has_policy(self) -> bool:
 		return bool(
 			frappe.db.sql(
-				"SELECT 1 FROM pg_policies WHERE schemaname = current_schema() AND tablename = %s AND policyname = %s",
-				(self.table_name, POLICY_NAME),
+				"SELECT 1 FROM pg_policy WHERE polrelid = to_regclass(%s) AND polname = %s",
+				(self.quoted_name, POLICY_NAME),
 			)
 		)
 
@@ -106,12 +112,11 @@ class TenantTable:
 		rows = frappe.db.sql(
 			"""SELECT c.conname, array_agg(a.attname ORDER BY k.position)
 			FROM pg_constraint c
-			JOIN pg_class t ON t.oid = c.conrelid AND t.relnamespace = to_regnamespace(current_schema())
 			CROSS JOIN unnest(c.conkey) WITH ORDINALITY AS k(attnum, position)
 			JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
-			WHERE t.relname = %s AND c.contype = %s
+			WHERE c.conrelid = to_regclass(%s) AND c.contype = %s
 			GROUP BY c.conname""",
-			(self.table_name, kind),
+			(self.quoted_name, kind),
 		)
 		return [(name, list(columns)) for name, columns in rows]
 
@@ -119,12 +124,11 @@ class TenantTable:
 		return frappe.db.sql(
 			"""SELECT ic.relname, pg_get_indexdef(i.indexrelid), a.attname
 			FROM pg_index i
-			JOIN pg_class tc ON tc.oid = i.indrelid AND tc.relnamespace = to_regnamespace(current_schema())
 			JOIN pg_class ic ON ic.oid = i.indexrelid
-			LEFT JOIN pg_attribute a ON a.attrelid = tc.oid AND a.attnum = i.indkey[0]
+			LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
 			LEFT JOIN pg_constraint c ON c.conindid = i.indexrelid
-			WHERE tc.relname = %s AND i.indisunique AND c.oid IS NULL""",
-			(self.table_name,),
+			WHERE i.indrelid = to_regclass(%s) AND i.indisunique AND c.oid IS NULL""",
+			(self.quoted_name,),
 		)
 
 	@staticmethod

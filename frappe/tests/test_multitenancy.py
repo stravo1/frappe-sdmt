@@ -7,10 +7,11 @@ from psycopg import sql
 
 import frappe
 from frappe.cell import allow_shared_ddl, is_multitenant
+from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.core.doctype.log_settings.log_settings import clear_log_table
 from frappe.database.postgres.database import modify_query
 from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
-from frappe.database.postgres.tenancy import TENANT_SETTING
+from frappe.database.postgres.tenancy import TENANT_SETTING, get_site_schema
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, now_datetime
 from frappe.utils.safe_exec import safe_exec
@@ -169,6 +170,31 @@ class TestCellIsolation(IntegrationTestCase):
 			'SELECT count(*) FROM "tabScheduled Job Log" WHERE name = %s', (other_name,)
 		)
 		self.assertEqual(other_rows.fetchone()[0], 1)
+
+	def test_custom_doctype_lives_in_the_site_schema(self):
+		doctype = new_doctype(autoname="autoincrement").insert()
+		table, sequence = f"tab{doctype.name}", f"{frappe.scrub(doctype.name)}_id_seq"
+		self.addCleanup(self.drop_site_objects, table, sequence)
+		self.addCleanup(frappe.delete_doc, "DocType", doctype.name, force=True)
+
+		self.assertEqual(frappe.db.get_table_schema(table), get_site_schema())
+		self.assertTrue(frappe.db.sql("SELECT to_regclass(%s)", (f'"{get_site_schema()}".{sequence}',))[0][0])
+		self.assertTrue(frappe.db.table_exists(doctype.name))
+		self.assertIn("some_fieldname", frappe.db.get_table_columns(doctype.name))
+		todo = frappe.get_doc(doctype=doctype.name, some_fieldname="kept").insert()
+		self.assertEqual(frappe.db.get_value(doctype.name, todo.name, "some_fieldname"), "kept")
+		shared = self.other.execute("SELECT to_regclass(%s)", (f'public."{table}"',)).fetchone()[0]
+		self.assertIsNone(shared)
+
+	def drop_site_objects(self, table: str, sequence: str):
+		frappe.db.sql_ddl(f'DROP TABLE IF EXISTS "{get_site_schema()}"."{table}"')
+		frappe.db.sql_ddl(f'DROP SEQUENCE IF EXISTS "{get_site_schema()}".{sequence}')
+
+	def test_cell_refuses_standard_doctypes_and_shared_names(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "only install-app and migrate"):
+			new_doctype(custom=0).insert()
+		with self.assertRaisesRegex(frappe.ValidationError, "name of a shared DocType"):
+			new_doctype("Note").validate_doctype_in_cell()
 
 	def test_truncate_empties_only_this_site(self):
 		name = self.insert_other_todo(f"kept-{frappe.generate_hash(length=8)}")

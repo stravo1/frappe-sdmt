@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Union
 import frappe
 from frappe import _
 from frappe.cache_manager import clear_controller_cache, clear_user_cache
+from frappe.cell import is_multitenant
 from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 from frappe.database import savepoint
@@ -36,7 +37,7 @@ from frappe.model.meta import Meta
 from frappe.modules import get_doc_path, make_boilerplate
 from frappe.modules.import_file import get_file_path
 from frappe.permissions import ALL_USER_ROLE, AUTOMATIC_ROLES, SYSTEM_USER_ROLE
-from frappe.utils import cint, cstr, flt, get_datetime, is_a_property, random_string
+from frappe.utils import cint, cstr, flt, get_datetime, get_table_name, is_a_property, random_string
 from frappe.website.utils import clear_cache
 
 if TYPE_CHECKING:
@@ -224,6 +225,7 @@ class DocType(Document):
 		self.check_developer_mode()
 
 		self.validate_name()
+		self.validate_doctype_in_cell()
 
 		self.set_defaults_for_single_and_table()
 		self.scrub_field_names()
@@ -1121,6 +1123,19 @@ class DocType(Document):
 		"""Return the highest `idx`."""
 		max_idx = frappe.db.sql("""select max(idx) from `tabDocField` where parent = %s""", self.name)
 		return (max_idx and max_idx[0][0]) or 0
+
+	def validate_doctype_in_cell(self):
+		"""Sites of a cell share the standard DocTypes, so only install-app and migrate add them. A custom
+		DocType's table is in the site schema, after `public` in search_path, so a shared table's name would hide it."""
+		if not is_multitenant() or frappe.flags.in_shared_ddl:
+			return
+		if not self.is_new():
+			return
+		if not self.custom:
+			frappe.throw(_("In a cell, only install-app and migrate can create a standard DocType"))
+		shared_table = f'"{frappe.db.db_schema}"."{get_table_name(self.name)}"'
+		if frappe.db.sql("SELECT to_regclass(%s)", (shared_table,))[0][0]:
+			frappe.throw(_("{0} is the name of a shared DocType. Choose another name.").format(self.name))
 
 	def validate_name(self, name=None):
 		if not name:

@@ -2135,7 +2135,7 @@ class Engine:
 				target_table = frappe.utils.get_table_name(doctype)
 				info_schema = frappe.qb.Schema("information_schema")
 				columns = info_schema.columns
-				current_schema = frappe.conf.get("db_schema", "public")
+				current_schema = frappe.db.get_table_schema(target_table)
 				res = (
 					frappe.qb.from_(columns)
 					.select(columns.data_type)

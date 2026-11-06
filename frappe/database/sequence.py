@@ -37,6 +37,7 @@ def create_sequence(
 	increment_by: int = 0,
 	min_value: int = 0,
 	max_value: int = 0,
+	schema: str | None = None,
 ) -> str:
 	sequence_name = scrub(doctype_name + slug)
 
@@ -75,7 +76,8 @@ def create_sequence(
 	if check_not_exists:
 		query += " if not exists"
 
-	query += f" {sequence_name}"
+	# a cell puts the sequence of a custom DocType in the site schema, next to its table
+	query += f' "{schema}".{sequence_name}' if schema else f" {sequence_name}"
 
 	if increment_by:
 		# default is 1
@@ -277,8 +279,8 @@ def _sqlite_seed_value(doctype_name: str) -> int:
 def _get_existing_sequences() -> set[str]:
 	if db.db_type == "postgres":
 		rows = db.sql(
-			"""SELECT sequence_name FROM information_schema.sequences
-			WHERE sequence_schema = 'public'"""
+			"SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema IN %s",
+			(tuple(db.schemas),),
 		)
 	else:
 		rows = db.sql(

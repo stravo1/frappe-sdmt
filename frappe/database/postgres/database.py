@@ -16,7 +16,7 @@ from frappe.cell import is_multitenant
 from frappe.database.database import CREATE_OR_DROP, DDL_QUERY_TYPES, Database
 from frappe.database.postgres.schema import PostgresTable
 from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
-from frappe.database.postgres.tenancy import TENANT_COLUMN, TENANT_SETTING
+from frappe.database.postgres.tenancy import TENANT_COLUMN, TENANT_SETTING, get_site_schema
 from frappe.database.utils import EmptyQueryValues, convert_backtick_identifiers, get_query_type
 from frappe.utils import cstr, get_table_name
 
@@ -379,6 +379,24 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 	def db_schema(self):
 		return frappe.conf.get("db_schema", "public").replace("'", "").replace('"', "")
 
+	@property
+	def schemas(self) -> list[str]:
+		"""The search_path. In a cell the site schema comes after the shared one, so a site table
+		never hides a shared table, and unqualified DDL still creates shared tables."""
+		if frappe.conf.get("tenant"):
+			return [self.db_schema, get_site_schema()]
+		return [self.db_schema]
+
+	def get_table_schema(self, table_name: str) -> str:
+		"""The schema that holds the table: in a cell, a custom DocType's table is in the site schema."""
+		if not is_multitenant():
+			return self.db_schema
+		schema = self.sql(
+			"SELECT relnamespace::regnamespace::text FROM pg_class WHERE oid = to_regclass(%s)",
+			(f'"{table_name}"',),
+		)
+		return schema[0][0] if schema else self.db_schema
+
 	def connect(self):
 		# psycopg's array dumpers form a reference cycle, so a replaced connection would stay open,
 		# transaction and locks included, until garbage collection
@@ -421,7 +439,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		conn.execute(
 			sql.SQL(
 				"SET search_path TO {}; SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
-			).format(sql.Identifier(self.db_schema))
+			).format(sql.SQL(", ").join(sql.Identifier(schema) for schema in self.schemas))
 		)
 		if tenant := frappe.conf.get("tenant"):
 			# row-level security policies of a cell read this for the whole session. A cell revokes
@@ -566,14 +584,14 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		return self.sql(
 			"""select c.relname
 			from pg_class c
-			where c.relnamespace = to_regnamespace(%(schema)s)
+			where c.relnamespace in (select oid from pg_namespace where nspname in %(schemas)s)
 				and c.relkind in ('r', 'p')
 				and (
 					c.relname not like 'tab%%'
 					or c.relname in %(core_tables)s
 					or c.relname in (select 'tab' || d.name from "tabDocType" d)
 				)""",
-			{"schema": self.db_schema, "core_tables": tuple(CORE_TABLES)},
+			{"schemas": tuple(self.schemas), "core_tables": tuple(CORE_TABLES)},
 			pluck=True,
 		)
 
@@ -603,7 +621,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			.select(information_schema.columns.column_name)
 			.where(
 				(information_schema.columns.table_name == table)
-				& (information_schema.columns.table_schema == self.db_schema)
+				& (information_schema.columns.table_schema == self.get_table_schema(table))
 			)
 			.run(pluck=True)
 		)
@@ -648,7 +666,9 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			for suffix in (None, "unique", *INDEX_METHODS):
 				if index_name == get_qualified_index_name(old_table, columns, suffix):
 					new_index_name = get_qualified_index_name(new_table, columns, suffix)
-					self.sql(f'ALTER INDEX "{self.db_schema}"."{index_name}" RENAME TO "{new_index_name}"')
+					self.sql(
+						f'ALTER INDEX "{self.get_table_schema(new_table)}"."{index_name}" RENAME TO "{new_index_name}"'
+					)
 					break
 
 	def get_index_columns(self, table_name: str) -> dict[str, list[str]]:
@@ -668,14 +688,14 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 				JOIN pg_namespace n ON n.oid = tc.relnamespace
 				WHERE tc.relname = %s AND n.nspname = %s
 				""",
-				(table_name, self.db_schema),
+				(table_name, self.get_table_schema(table_name)),
 			)
 		)
 
 	def describe(self, doctype: str) -> list | tuple:
 		return self.sql(
 			"SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_NAME = %(table_name)s AND table_schema = %(schema)s",
-			{"table_name": get_table_name(doctype), "schema": self.db_schema},
+			{"table_name": get_table_name(doctype), "schema": self.get_table_schema(get_table_name(doctype))},
 		)
 
 	def change_column_type(
@@ -775,7 +795,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			"""SELECT 1 FROM pg_indexes WHERE tablename=%s
 			and schemaname = %s
 			and indexname=%s limit 1""",
-			(table_name, self.db_schema, index_name),
+			(table_name, self.get_table_schema(table_name), index_name),
 		)
 
 	def get_column_index(self, table_name: str, fieldname: str, unique: bool = False) -> frappe._dict | None:
@@ -822,7 +842,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 				AND i.indpred IS NULL
 			LIMIT 1
 			""",
-			{"table_name": table_name, "schema": self.db_schema, "fieldname": fieldname},
+			{"table_name": table_name, "schema": self.get_table_schema(table_name), "fieldname": fieldname},
 			as_dict=True,
 		)
 		return result[0] if result else None
@@ -877,7 +897,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		include_clause = f""" INCLUDE ("{'", "'.join(include)}")""" if include else ""
 		condition = f" WHERE {where}" if where else ""
 		self.sql_ddl(
-			f'CREATE INDEX IF NOT EXISTS "{index_name}" ON "{self.db_schema}"."{table_name}"'
+			f'CREATE INDEX IF NOT EXISTS "{index_name}" ON "{self.get_table_schema(table_name)}"."{table_name}"'
 			f"{method} ({self._index_target(clean_fields, using)}){include_clause}{condition}"
 		)
 		# `search_index` stands for a plain index, so a partial, covering or `using` one must not set it
@@ -946,7 +966,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			AND constraint_type='UNIQUE'
 			AND constraint_schema=%s
 			AND CONSTRAINT_NAME IN (%s, %s)""",
-			("tab" + doctype, self.db_schema, constraint_name, legacy_name),
+			("tab" + doctype, self.get_table_schema("tab" + doctype), constraint_name, legacy_name),
 		):
 			self.commit()
 
@@ -956,7 +976,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 					ADD CONSTRAINT {constraint} UNIQUE ({fields})"""
 				)
 				.format(
-					schema=sql.Identifier(self.db_schema),
+					schema=sql.Identifier(self.get_table_schema("tab" + doctype)),
 					table=sql.Identifier("tab" + doctype),
 					constraint=sql.Identifier(constraint_name),
 					fields=sql.SQL(", ").join(sql.Identifier(field) for field in fields),
@@ -1018,7 +1038,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 				AND a.table_schema = %(schema)s
 			GROUP BY a.column_name, a.data_type, a.column_default, a.character_maximum_length, a.is_nullable, a.numeric_precision, a.numeric_scale, a.datetime_precision, a.is_generated;
 		""".replace("LEADING_KEY", leading_key),
-			{"table_name": table_name, "schema": self.db_schema},
+			{"table_name": table_name, "schema": self.get_table_schema(table_name)},
 			as_dict=1,
 		)
 		if is_multitenant():
@@ -1037,7 +1057,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			.where(
 				(information_schema.columns.table_name == table)
 				& (information_schema.columns.column_name == column)
-				& (information_schema.columns.table_schema == self.db_schema)
+				& (information_schema.columns.table_schema == self.get_table_schema(table))
 			)
 			.run(pluck=True)[0]
 		)
@@ -1052,7 +1072,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		# reltuples is -1 until the table has been vacuumed or analyzed.
 		count = self.sql(
 			"select c.reltuples from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relname = %s and n.nspname = %s and c.relkind = 'r'",
-			(table, self.db_schema),
+			(table, self.get_table_schema(table)),
 		)
 		return max(cint(count[0][0]), 0) if count else 0
 

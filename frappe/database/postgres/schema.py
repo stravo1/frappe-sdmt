@@ -3,6 +3,8 @@ import re
 
 import frappe
 from frappe import _
+from frappe.cell import is_multitenant
+from frappe.database.postgres.tenancy import SITE_SCHEMA_PREFIX, TenantTable, get_site_schema
 from frappe.database.schema import NOT_NULL_TYPES, DbColumn, DBTable, get_definition
 from frappe.utils import cint, cstr, flt
 from frappe.utils.defaults import get_not_null_defaults
@@ -125,9 +127,10 @@ class PostgresTable(DBTable):
 				)
 			)
 
+		table = self.get_table_for_create()
 		# creating sequence(s)
 		if not self.meta.issingle and self.meta.autoname == "autoincrement":
-			frappe.db.create_sequence(self.doctype, check_not_exists=True)
+			frappe.db.create_sequence(self.doctype, check_not_exists=True, schema=self.site_schema)
 			name_column = "name bigint primary key"
 
 		elif not self.meta.issingle and self.meta.autoname == "UUID":
@@ -136,7 +139,7 @@ class PostgresTable(DBTable):
 		# TODO: set docstatus length
 		# create table
 		frappe.db.sql(
-			f"""create table `{self.table_name}` (
+			f"""create table {table} (
 			{name_column},
 			creation timestamp(6),
 			modified timestamp(6),
@@ -151,6 +154,34 @@ class PostgresTable(DBTable):
 		self.create_indexes()
 		self.ensure_tenant_shape()
 		frappe.db.commit()
+
+	@property
+	def site_schema(self) -> str | None:
+		"""In a cell a custom DocType's table goes in the site schema. Standard DocTypes share `public`."""
+		return get_site_schema() if is_multitenant() and self.meta.custom else None
+
+	def get_table_for_create(self) -> str:
+		if self.site_schema:
+			frappe.db.sql(f'CREATE SCHEMA IF NOT EXISTS "{self.site_schema}"')
+			return f'"{self.site_schema}".`{self.table_name}`'
+		if is_multitenant():
+			self.check_no_site_has_the_table()
+		return f"`{self.table_name}`"
+
+	def check_no_site_has_the_table(self):
+		"""A new shared table would hide a site's custom DocType table of the same name."""
+		schemas = frappe.db.sql(
+			"""SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relname = %s AND n.nspname LIKE %s""",
+			(self.table_name, SITE_SCHEMA_PREFIX.replace("_", "\\_") + "%"),
+			pluck=True,
+		)
+		if schemas:
+			frappe.throw(
+				_(
+					"Cannot create the shared table {0}: sites already have a custom DocType with this name ({1})"
+				).format(self.table_name, ", ".join(schemas))
+			)
 
 	def create_indexes(self):
 		if self.meta.get("istable", default=0):
@@ -371,9 +402,6 @@ class PostgresTable(DBTable):
 		return error.diag.constraint_name
 
 	def ensure_tenant_shape(self):
-		from frappe.cell import is_multitenant
-		from frappe.database.postgres.tenancy import TenantTable
-
 		if is_multitenant():
 			TenantTable(self.table_name).ensure()
 
