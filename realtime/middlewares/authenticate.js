@@ -14,10 +14,6 @@ function authenticate_with_frappe(socket, next) {
 	let namespace = socket.nsp.name;
 	namespace = namespace.slice(1, namespace.length); // remove leading `/`
 
-	if (namespace != get_site_name(socket)) {
-		next(new Error("Invalid namespace"));
-	}
-
 	if (get_hostname(socket.request.headers.host) != get_hostname(socket.request.headers.origin)) {
 		next(new Error("Invalid origin"));
 		return;
@@ -76,6 +72,12 @@ function authenticate_with_frappe(socket, next) {
 				);
 				const retry_data = await retry_res.json();
 				message = retry_data.message;
+			}
+
+			// the web server found the site from the host, which can be an added domain of a cell site
+			if (namespace != message.site) {
+				next(new Error("Invalid namespace"));
+				return;
 			}
 
 			socket.user = message.user;

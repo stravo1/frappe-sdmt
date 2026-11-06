@@ -211,10 +211,8 @@ def is_streaming_request(request: Request) -> bool:
 
 
 def init_request(request):
-	site = (
-		_site
-		or request.headers.get("X-Frappe-Site-Name")
-		or get_site_for_host(get_request_host(request), _sites_path)
+	site = _site or get_site_for_host(
+		request.headers.get("X-Frappe-Site-Name") or get_request_host(request), _sites_path
 	)
 	try:
 		frappe.init(site, sites_path=_sites_path, force=True, is_request=True)

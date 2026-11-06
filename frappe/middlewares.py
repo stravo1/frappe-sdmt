@@ -6,7 +6,8 @@ from pathlib import Path
 from werkzeug.middleware.shared_data import SharedDataMiddleware
 
 import frappe
-from frappe.utils import cstr, get_site_name
+from frappe.cell import get_site_for_host
+from frappe.utils import cstr
 from frappe.utils.response import FORCE_DOWNLOAD_EXTENSIONS
 
 
@@ -31,7 +32,8 @@ class StaticDataMiddleware(SharedDataMiddleware):
 
 	def get_directory_loader(self, directory):
 		def loader(path):
-			site = get_site_name(frappe.app._site or self.environ.get("HTTP_HOST"))
+			host = self.environ.get("HTTP_X_FRAPPE_SITE_NAME") or self.environ.get("HTTP_HOST")
+			site = frappe.app._site or get_site_for_host(host, directory)
 			files_path = (Path(directory) / site / "public" / "files").resolve()
 			requested_path = Path(cstr(path))
 			path = (files_path / requested_path).resolve()

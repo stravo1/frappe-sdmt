@@ -161,6 +161,8 @@ def get_user_info():
 		"user": frappe.session.user,
 		"user_type": user_type,
 		"installed_apps": frappe.get_active_apps(),
+		# the host can be an added domain of a cell site, so the socket server learns the site here
+		"site": frappe.local.site,
 	}
 
 

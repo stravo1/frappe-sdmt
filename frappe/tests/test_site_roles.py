@@ -7,6 +7,7 @@ import psycopg
 from psycopg import sql
 
 import frappe
+import frappe.app
 from frappe.cell import (
 	Cell,
 	add_site_domain,
@@ -28,6 +29,7 @@ from frappe.database.postgres.site_roles import (
 from frappe.database.postgres.tenancy import get_site_schema
 from frappe.desk.doctype.system_console.system_console import execute_code
 from frappe.installer import drop_cell_site
+from frappe.middlewares import StaticDataMiddleware
 from frappe.tests import IntegrationTestCase
 from frappe.tests.test_multitenancy import connect_to_cell, get_other_site_of_cell
 from frappe.utils.scheduler import NEXT_EVENT_LIMIT, get_due_sites, get_seconds_to_next_event
@@ -348,6 +350,22 @@ class TestSiteRoles(IntegrationTestCase):
 
 		remove_site_domain(domain)
 		self.assertEqual(get_site_for_host(domain, sites_path), domain)
+
+	def test_an_added_domain_serves_the_site_files(self):
+		domain = f"test-{frappe.generate_hash(length=8)}.example.com"
+		add_site_domain(domain)
+		self.addCleanup(remove_site_domain, domain)
+		file_name = f"test-{frappe.generate_hash(length=8)}.txt"
+		path = os.path.join(frappe.get_site_path("public", "files"), file_name)
+		with open(path, "w") as file:
+			file.write("site file")
+		self.addCleanup(os.remove, path)
+
+		middleware = StaticDataMiddleware(lambda *_: [], {})
+		middleware.environ = {"HTTP_HOST": f"{domain}:8000"}
+		with patch.object(frappe.app, "_site", None):
+			name, _ = middleware.get_directory_loader(frappe.local.sites_path)(file_name)
+		self.assertEqual(name, file_name)
 
 	def test_the_scheduler_skips_a_site_until_its_next_event(self):
 		site, cell = frappe.local.site, Cell(frappe.conf.cell)
