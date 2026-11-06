@@ -45,12 +45,10 @@ def allow_shared_ddl():
 	if not is_multitenant() or frappe.flags.in_shared_ddl:
 		yield
 		return
-	if uses_site_role():
+	site_role = uses_site_role()
+	if site_role:
 		frappe.db.commit()
-		connection = owner_connection()
-	else:
-		connection = nullcontext()
-	with connection:
+	with owner_connection() if site_role else nullcontext():
 		frappe.flags.in_shared_ddl = True
 		try:
 			frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
@@ -63,6 +61,9 @@ def allow_shared_ddl():
 			raise
 		finally:
 			frappe.flags.in_shared_ddl = False
+	if site_role:
+		# a repeatable read snapshot that an after-commit callback took would miss the owner's work
+		frappe.db.commit()
 
 
 def set_site_suspended(suspended: bool):

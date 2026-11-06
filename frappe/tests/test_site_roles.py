@@ -235,6 +235,15 @@ class TestSiteRoles(IntegrationTestCase):
 		self.assertIs(frappe.local.db, original)
 		self.assertEqual(frappe.db.get_value("ToDo", self.own_name, "description"), "owner committed")
 
+	def test_site_reads_the_owner_work_after_a_callback_read_before_it(self):
+		frappe.db.after_commit.add(lambda: frappe.db.sql("SELECT 1"))
+		with allow_shared_ddl():
+			frappe.db.set_value("ToDo", self.own_name, "description", "owner committed")
+		self.assertEqual(
+			frappe.db.sql('SELECT description FROM "tabToDo" WHERE name = %s', (self.own_name,))[0][0],
+			"owner committed",
+		)
+
 	def test_owner_connection_rolls_back_and_restores_after_an_error(self):
 		original = frappe.local.db
 		with self.assertRaisesRegex(RuntimeError, "owner failure"):
