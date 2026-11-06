@@ -423,8 +423,9 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			).format(sql.Identifier(self.db_schema))
 		)
 		if tenant := frappe.conf.get("tenant"):
-			# row-level security policies of a cell read this for the whole session
-			conn.execute("SELECT set_config(%s, %s, false)", (TENANT_SETTING, tenant))
+			# row-level security policies of a cell read this for the whole session. A cell revokes
+			# set_config, and frappe.db.sql runs one statement only, so site SQL cannot change it.
+			conn.execute(sql.SQL("SET {} TO {}").format(sql.SQL(TENANT_SETTING), sql.Literal(tenant)))
 		# on its own: sent together, the settings would join the transaction and its rollback
 		if not self.autocommit:
 			conn.execute("START TRANSACTION")

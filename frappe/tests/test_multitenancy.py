@@ -3,11 +3,14 @@ import os
 from unittest import skipUnless
 
 import psycopg
+from psycopg import sql
 
 import frappe
 from frappe.cell import is_multitenant
 from frappe.database.postgres.database import modify_query
+from frappe.database.postgres.tenancy import TENANT_SETTING
 from frappe.tests import IntegrationTestCase
+from frappe.utils.safe_exec import safe_exec
 
 
 def get_other_site_of_cell() -> tuple[str, str] | None:
@@ -35,7 +38,7 @@ def connect_to_cell(tenant: str | None) -> psycopg.Connection:
 		autocommit=True,
 	)
 	if tenant:
-		connection.execute("SELECT set_config('frappe.tenant', %s, false)", (tenant,))
+		connection.execute(sql.SQL("SET {} TO {}").format(sql.SQL(TENANT_SETTING), sql.Literal(tenant)))
 	return connection
 
 
@@ -114,6 +117,17 @@ class TestCellIsolation(IntegrationTestCase):
 				connection.execute('SELECT name FROM "tabToDo" LIMIT 1')
 			with self.assertRaises(psycopg.errors.UndefinedObject):
 				connection.execute("""INSERT INTO "tabToDo" (name, description) VALUES ('no-site', 'x')""")
+
+	def test_site_sql_cannot_change_the_tenant_setting(self):
+		change = f"select set_config('{TENANT_SETTING}', '{self.other_tenant}', false)"
+		for run in (lambda: frappe.db.sql(change), lambda: safe_exec(f'frappe.db.sql("{change}")')):
+			with self.subTest(run=run), self.assertRaises(psycopg.errors.InsufficientPrivilege):
+				run()
+			frappe.db.rollback()
+
+		self.assertEqual(
+			frappe.db.sql(f"select current_setting('{TENANT_SETTING}')")[0][0], frappe.conf.tenant
+		)
 
 	def test_truncate_empties_only_this_site(self):
 		name = self.insert_other_todo(f"kept-{frappe.generate_hash(length=8)}")

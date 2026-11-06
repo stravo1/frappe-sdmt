@@ -5,6 +5,7 @@ import frappe
 
 CELLS_FOLDER = "cells"
 REGISTRY_TABLE = "__Cell Site"
+SET_CONFIG_FUNCTION = "pg_catalog.set_config(text, text, boolean)"
 
 
 def is_multitenant() -> bool:
@@ -68,6 +69,7 @@ class Cell:
 		from frappe.database.postgres.tenancy import ensure_tenant_tables
 
 		setup_database()
+		self.revoke_set_config()
 		frappe.connect(set_admin_as_user=False)
 		import_db_from_sql()
 		frappe.connect(set_admin_as_user=False)
@@ -80,6 +82,25 @@ class Cell:
 		)
 		ensure_tenant_tables()
 		frappe.db.commit()
+
+	def revoke_set_config(self):
+		"""Stop SQL from changing frappe.tenant: Frappe sets it with a SET statement, which site SQL cannot run.
+		Only a superuser can revoke a function of pg_catalog."""
+		from frappe.database import get_db
+
+		root_db = get_db(
+			socket=frappe.conf.db_socket,
+			host=frappe.conf.db_host,
+			port=frappe.conf.db_port,
+			user=frappe.flags.root_login,
+			password=frappe.flags.root_password,
+			cur_db_name=frappe.conf.db_name,
+		)
+		try:
+			root_db.sql(f"REVOKE EXECUTE ON FUNCTION {SET_CONFIG_FUNCTION} FROM PUBLIC")
+			root_db.commit()
+		finally:
+			root_db.close()
 
 
 def register_site(site: str):
