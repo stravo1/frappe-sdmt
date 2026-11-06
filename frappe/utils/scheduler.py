@@ -12,18 +12,22 @@ import datetime
 import os
 import random
 import time
+from collections.abc import Iterable
 from typing import NoReturn
 
 from redis.exceptions import RedisError
 from rq.defaults import DEFAULT_WORKER_TTL
 
 import frappe
+from frappe.cell import Cell, is_multitenant
 from frappe.utils import cint, get_bench_id, get_bench_path, get_datetime, get_sites, now_datetime
 from frappe.utils.background_jobs import get_redis_conn, set_niceness
 from frappe.utils.caching import redis_cache
 
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 DEFAULT_SCHEDULER_TICK = 4 * 60
+# the longest the scheduler skips a site of a cell, in seconds: the dormancy check is cached as long
+NEXT_EVENT_LIMIT = 60 * 60
 SCHEDULER_HEARTBEAT_INTERVAL = 30
 SCHEDULER_HEARTBEAT_TTL = DEFAULT_WORKER_TTL
 
@@ -118,19 +122,40 @@ def enqueue_events_for_all_sites() -> None:
 
 	with frappe.init_site():
 		sites = get_sites()
+		cells = Cell.get_cells(frappe.local.sites_path)
+
+	# a cell's registry tells which of its sites have an event due, so the others are not opened
+	cell_sites = {cell: cell.get_scheduled_sites() for cell in cells}
+	due_sites = get_due_sites(sites, cell_sites.values())
 
 	# Sites are sorted in alphabetical order, shuffle to randomize priorities
-	random.shuffle(sites)
+	random.shuffle(due_sites)
 
-	for site in sites:
+	next_events = {}
+	for site in due_sites:
 		_update_scheduler_heartbeat()
 		try:
-			enqueue_events_for_site(site=site)
+			next_events[site] = enqueue_events_for_site(site=site)
 		except Exception:
 			frappe.logger("scheduler").debug(f"Failed to enqueue events for site: {site}", exc_info=True)
 
+	for cell, scheduled_sites in cell_sites.items():
+		cell.set_next_event_times(
+			{site: next_events[site] for site in scheduled_sites if site in next_events}
+		)
 
-def enqueue_events_for_site(site: str) -> None:
+
+def get_due_sites(sites: list[str], cell_sites: Iterable[dict[str, bool]]) -> list[str]:
+	"""The sites to visit: a site of a cell when its next event is due, every other site always."""
+	is_due = {}
+	for scheduled_sites in cell_sites:
+		is_due.update(scheduled_sites)
+	return [site for site in sites if is_due.get(site, True)]
+
+
+def enqueue_events_for_site(site: str) -> float | None:
+	"""Return the seconds until the next event of a cell site is due, or None to visit the site on the next tick."""
+
 	def log_exc():
 		frappe.logger("scheduler").error(f"Exception in Enqueue Events for Site {site}", exc_info=True)
 
@@ -138,13 +163,15 @@ def enqueue_events_for_site(site: str) -> None:
 		frappe.init(site)
 		frappe.connect()
 		if is_scheduler_inactive():
-			return
+			return NEXT_EVENT_LIMIT if is_multitenant() else None
 
 		enqueue_events()
 
 		frappe.logger("scheduler").debug(f"Queued events for site {site}")
+		return get_seconds_to_next_event() if is_multitenant() else None
 	except frappe.SiteSuspendedError:
 		frappe.logger("scheduler").debug(f"Site {site} is suspended")
+		return NEXT_EVENT_LIMIT
 	except Exception as e:
 		if frappe.db.is_access_denied(e):
 			frappe.logger("scheduler").debug(f"Access denied for site {site}")
@@ -152,6 +179,19 @@ def enqueue_events_for_site(site: str) -> None:
 
 	finally:
 		frappe.destroy()
+
+
+def get_seconds_to_next_event() -> float:
+	"""The scheduler skips a dormant cell site until the dormancy check runs again, and others until an event
+	is due. A Scheduled Job Type made in the meantime waits at most NEXT_EVENT_LIMIT."""
+	if not schedule_jobs_based_on_activity():
+		return NEXT_EVENT_LIMIT
+	now = now_datetime()
+	next_executions = [
+		job_type.get_next_execution()
+		for job_type in frappe.get_docs("Scheduled Job Type", filters={"stopped": 0})
+	]
+	return min([NEXT_EVENT_LIMIT, *((execution - now).total_seconds() for execution in next_executions)])
 
 
 def enqueue_events() -> list[str] | None:

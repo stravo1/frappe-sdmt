@@ -13,6 +13,8 @@ def ensure_site_registry():
 	frappe.db.sql(
 		f"CREATE TABLE IF NOT EXISTS {SITES_TABLE} (name text PRIMARY KEY, tenant varchar(140) NOT NULL UNIQUE)"
 	)
+	# when the scheduler next visits the site; NULL is now
+	frappe.db.sql(f"ALTER TABLE {SITES_TABLE} ADD COLUMN IF NOT EXISTS next_event_at timestamptz")
 	frappe.db.sql(
 		f"""CREATE TABLE IF NOT EXISTS {DOMAINS_TABLE} (domain text PRIMARY KEY,
 		site text NOT NULL REFERENCES {SITES_TABLE} ON DELETE CASCADE)"""
@@ -50,6 +52,27 @@ def remove_domain(site: str, domain: str):
 		f"DELETE FROM {DOMAINS_TABLE} WHERE domain = %s AND site = %s RETURNING domain", (domain, site)
 	):
 		frappe.throw(_("{0} is not a domain of site {1}").format(domain, site), title=_("Invalid Domain"))
+
+
+def get_scheduled_sites(connection: psycopg.Connection) -> dict[str, bool]:
+	"""On a plain owner connection: each site of the cell, and whether the scheduler must visit it now."""
+	try:
+		rows = connection.execute(
+			f"SELECT name, coalesce(next_event_at <= now(), true) FROM {SITES_TABLE}"
+		).fetchall()
+	except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
+		# a cell made before the registry: the scheduler visits its sites on every tick
+		return {}
+	return dict(rows)
+
+
+def set_next_event_times(connection: psycopg.Connection, seconds: dict[str, float | None]):
+	"""On a plain owner connection. None makes the scheduler visit the site on its next tick."""
+	with connection.cursor() as cursor:
+		cursor.executemany(
+			f"UPDATE {SITES_TABLE} SET next_event_at = now() + make_interval(secs => %s) WHERE name = %s",
+			[(site_seconds, site) for site, site_seconds in seconds.items()],
+		)
 
 
 def get_domain_site(connection: psycopg.Connection, domain: str) -> str | None:

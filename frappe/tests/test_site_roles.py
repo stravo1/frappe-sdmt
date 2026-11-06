@@ -30,6 +30,7 @@ from frappe.desk.doctype.system_console.system_console import execute_code
 from frappe.installer import drop_cell_site
 from frappe.tests import IntegrationTestCase
 from frappe.tests.test_multitenancy import connect_to_cell, get_other_site_of_cell
+from frappe.utils.scheduler import NEXT_EVENT_LIMIT, get_due_sites, get_seconds_to_next_event
 
 
 @skipUnless(uses_site_role(), "needs a cell site that logs in as its own role")
@@ -347,6 +348,21 @@ class TestSiteRoles(IntegrationTestCase):
 
 		remove_site_domain(domain)
 		self.assertEqual(get_site_for_host(domain, sites_path), domain)
+
+	def test_the_scheduler_skips_a_site_until_its_next_event(self):
+		site, cell = frappe.local.site, Cell(frappe.conf.cell)
+		self.addCleanup(cell.set_next_event_times, {site: None})
+		self.assertLessEqual(get_seconds_to_next_event(), NEXT_EVENT_LIMIT)
+
+		cell.set_next_event_times({site: 600})
+		self.assertIs(cell.get_scheduled_sites()[site], False)
+		self.assertNotIn(site, get_due_sites([site], [cell.get_scheduled_sites()]))
+
+		cell.set_next_event_times({site: None})
+		self.assertIs(cell.get_scheduled_sites()[site], True)
+		self.assertEqual(
+			get_due_sites([site, "classic.localhost"], [{site: True}]), [site, "classic.localhost"]
+		)
 
 	def test_drop_site_role_refuses_the_cell_owner(self):
 		with (

@@ -233,18 +233,35 @@ class Cell:
 					site_tenants[site] = config["tenant"]
 		return site_tenants
 
-	def get_domain_site(self, domain: str) -> str | None:
-		from frappe.database.postgres.site_registry import get_domain_site
-
+	def get_registry_connection(self) -> psycopg.Connection:
+		"""A plain owner connection, for request routing and the scheduler, which run before any site is set up."""
 		config = self.get_config()
-		with psycopg.connect(
+		return psycopg.connect(
 			dbname=config["db_name"],
 			user=config["db_user"],
 			password=config["db_password"],
 			host=config.get("db_socket") or config.get("db_host"),
 			port=config.get("db_port"),
-		) as connection:
+		)
+
+	def get_domain_site(self, domain: str) -> str | None:
+		from frappe.database.postgres.site_registry import get_domain_site
+
+		with self.get_registry_connection() as connection:
 			return get_domain_site(connection, domain)
+
+	def get_scheduled_sites(self) -> dict[str, bool]:
+		from frappe.database.postgres.site_registry import get_scheduled_sites
+
+		with self.get_registry_connection() as connection:
+			return get_scheduled_sites(connection)
+
+	def set_next_event_times(self, seconds: dict[str, float | None]):
+		from frappe.database.postgres.site_registry import set_next_event_times
+
+		if seconds:
+			with self.get_registry_connection() as connection:
+				set_next_event_times(connection, seconds)
 
 	def get_config(self) -> dict:
 		if not self.exists:
