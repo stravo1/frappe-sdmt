@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.cache_manager import clear_doctype_cache
+from frappe.cell import is_multitenant
 from frappe.core.doctype.doctype.doctype import (
 	CannotIndexedError,
 	DocType,
@@ -98,12 +99,15 @@ class TestDocType(IntegrationTestCase):
 			table_name = "information_schema.sequences"
 			conditions = f"sequence_name = '{self._testMethodName}_id_seq'"
 
-		# check if sequence table is created
-		self.assertTrue(
-			frappe.db.sql(
-				f"""select * from {table_name}
-				where {conditions}"""
-			)
+		# check if sequence table is created, except in a cell, which counts the names in tabSeries
+		self.assertEqual(
+			bool(
+				frappe.db.sql(
+					f"""select * from {table_name}
+					where {conditions}"""
+				)
+			),
+			not is_multitenant(),
 		)
 
 		# change the autoname/naming rule back to original
