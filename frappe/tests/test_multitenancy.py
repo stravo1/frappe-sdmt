@@ -12,6 +12,7 @@ from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.core.doctype.log_settings.log_settings import clear_log_table
 from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 from frappe.custom.doctype.property_setter.property_setter import make_property_setter
+from frappe.database.postgres.custom_values import get_custom_value_fields
 from frappe.database.postgres.database import modify_query
 from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
 from frappe.database.postgres.tenancy import TENANT_SETTING, get_site_schema
@@ -242,6 +243,18 @@ class TestCellIsolation(IntegrationTestCase):
 		)
 		frappe.db.set_value("ToDo", todo.name, region, "south")
 		self.assertEqual(frappe.db.get_value("ToDo", todo.name, [region, "description"]), ("south", "custom"))
+
+	def test_custom_value_fields_follow_the_meta_after_a_rollback(self):
+		region = self.add_custom_field("Data")
+		frappe.db.commit()
+
+		frappe.delete_doc("Custom Field", f"ToDo-{region}")
+		frappe.clear_cache(doctype="ToDo")
+		self.assertNotIn(region, get_custom_value_fields("ToDo"))
+		frappe.db.rollback()
+
+		self.assertIn(region, get_custom_value_fields("ToDo"))
+		self.assertIn(region, [field.fieldname for field in frappe.get_meta("ToDo").fields])
 
 	def test_custom_fields_of_shared_tables_cannot_be_unique(self):
 		with self.assertRaisesRegex(frappe.ValidationError, "cannot be unique"):

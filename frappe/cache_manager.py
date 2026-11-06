@@ -128,10 +128,7 @@ def clear_defaults_cache(user=None):
 
 
 def clear_doctype_cache(doctype=None):
-	from frappe.database.postgres.custom_values import clear_custom_value_fields_cache
-
 	clear_controller_cache(doctype)
-	clear_custom_value_fields_cache()
 	frappe.client_cache.erase_persistent_caches(doctype=doctype)
 
 	if doctype:
@@ -146,10 +143,13 @@ def clear_doctype_cache(doctype=None):
 
 
 def _clear_doctype_cache_from_redis(doctype: str | None = None):
+	from frappe.database.postgres.custom_values import clear_custom_value_fields_cache
 	from frappe.desk.notifications import delete_notification_count_for
 	from frappe.email.doctype.notification.notification import clear_notification_cache
 	from frappe.model.meta import clear_meta_cache
 
+	# with the meta, also after a commit or rollback, or the two can disagree about a Custom Field
+	clear_custom_value_fields_cache()
 	to_del = ["is_table", "doctype_modules"]
 
 	if doctype:
