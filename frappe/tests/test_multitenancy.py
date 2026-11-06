@@ -194,7 +194,7 @@ class TestCellIsolation(IntegrationTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "only install-app and migrate"):
 			new_doctype(custom=0).insert()
 		with self.assertRaisesRegex(frappe.ValidationError, "name of a shared DocType"):
-			new_doctype("Note").validate_doctype_in_cell()
+			new_doctype("Note").insert()
 
 	def test_truncate_empties_only_this_site(self):
 		name = self.insert_other_todo(f"kept-{frappe.generate_hash(length=8)}")

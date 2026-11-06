@@ -391,9 +391,12 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		"""The schema that holds the table: in a cell, a custom DocType's table is in the site schema."""
 		if not is_multitenant():
 			return self.db_schema
+		# db_schema first, as in search_path: a test or a site config can point it at another schema
 		schema = self.sql(
-			"SELECT relnamespace::regnamespace::text FROM pg_class WHERE oid = to_regclass(%s)",
-			(f'"{table_name}"',),
+			"""SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relname = %(table)s AND n.nspname IN %(schemas)s
+			ORDER BY n.nspname = %(db_schema)s DESC LIMIT 1""",
+			{"table": table_name, "schemas": tuple(self.schemas), "db_schema": self.db_schema},
 		)
 		return schema[0][0] if schema else self.db_schema
 

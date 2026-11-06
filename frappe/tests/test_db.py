@@ -1317,7 +1317,8 @@ class TestDB(IntegrationTestCase):
 		with patch.dict(frappe.conf, {"db_schema": "Tenant A"}):
 			other = connect_again()
 		self.addCleanup(other.close)
-		self.assertEqual(other.sql("show search_path")[0][0], '"Tenant A"')
+		# a cell site also has its site schema after the configured one
+		self.assertTrue(other.sql("show search_path")[0][0].startswith('"Tenant A"'))
 
 	@run_only_if(db_type_is.POSTGRES)
 	def test_escape_round_trips_backslashes(self):
@@ -2481,8 +2482,8 @@ class TestDDLCommandsPost(IntegrationTestCase):
 				self.assertTrue(
 					frappe.db.sql(
 						"""SELECT 1 FROM pg_indexes
-						WHERE schemaname = current_schema() AND tablename = %s AND indexname = %s""",
-						(f"tab{dt.name}", index_name),
+						WHERE schemaname = %s AND tablename = %s AND indexname = %s""",
+						(frappe.db.get_table_schema(f"tab{dt.name}"), f"tab{dt.name}", index_name),
 					),
 					msg=f"{dt.name} is missing its composite add_index (schema-global name collision)",
 				)
