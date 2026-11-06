@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 
 import frappe
 from frappe import _
+from frappe.cell import assert_not_multitenant
 from frappe.core.doctype.recorder.db_optimizer import DBOptimizer, DBTable
 from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 from frappe.model.document import Document
@@ -143,6 +144,8 @@ def serialize_request(request):
 @frappe.whitelist()
 def add_indexes(indexes: str | list[dict]):
 	frappe.only_for("Administrator")
+	# the tables are shared with the other sites of a cell
+	assert_not_multitenant("add indexes from the Recorder")
 	indexes = frappe.parse_json(indexes)
 
 	for index in indexes:

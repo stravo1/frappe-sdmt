@@ -3,9 +3,12 @@
 
 import frappe
 from frappe import _
+from frappe.cell import is_multitenant
 from frappe.model.document import Document
 
 not_allowed_fieldtype_change = ["naming_series"]
+# a field property that needs a different column; the other properties are meta only
+COLUMN_PROPERTIES = frozenset(("fieldtype", "length", "precision", "unique"))
 
 
 class PropertySetter(Document):
@@ -41,6 +44,7 @@ class PropertySetter(Document):
 
 	def validate(self):
 		self.validate_fieldtype_change()
+		self.validate_column_change_in_cell()
 
 		if self.is_new():
 			delete_property_setter(self.doc_type, self.property, self.field_name, self.row_name)
@@ -53,6 +57,22 @@ class PropertySetter(Document):
 	def validate_fieldtype_change(self):
 		if self.property == "fieldtype" and self.field_name in not_allowed_fieldtype_change:
 			frappe.throw(_("Field type cannot be changed for {0}").format(self.field_name))
+
+	def validate_column_change_in_cell(self):
+		"""All sites of a cell share a standard DocType's table, so a site cannot change its columns."""
+		if (
+			not is_multitenant()
+			or frappe.flags.in_shared_ddl
+			or self.doctype_or_field != "DocField"
+			or self.property not in COLUMN_PROPERTIES
+			or frappe.get_meta(self.doc_type).custom
+		):
+			return
+		frappe.throw(
+			_("In a cell, the {0} of a field on the standard DocType {1} cannot change").format(
+				self.property, self.doc_type
+			)
+		)
 
 	def on_update(self):
 		if frappe.flags.in_patch:

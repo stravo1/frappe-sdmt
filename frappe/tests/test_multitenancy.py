@@ -9,6 +9,7 @@ import frappe
 from frappe.cell import allow_shared_ddl, is_multitenant
 from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.core.doctype.log_settings.log_settings import clear_log_table
+from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 from frappe.database.postgres.database import modify_query
 from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
 from frappe.database.postgres.tenancy import TENANT_SETTING, get_site_schema
@@ -195,6 +196,24 @@ class TestCellIsolation(IntegrationTestCase):
 			new_doctype(custom=0).insert()
 		with self.assertRaisesRegex(frappe.ValidationError, "name of a shared DocType"):
 			new_doctype("Note").insert()
+
+	def test_property_setters_cannot_change_shared_columns(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "length of a field on the standard DocType Note"):
+			make_property_setter("Note", "title", "length", "300", "Int")
+
+	def test_meta_only_property_setters_leave_the_shared_table_alone(self):
+		column_default = """SELECT column_default FROM information_schema.columns
+			WHERE table_schema = 'public' AND table_name = 'tabToDo' AND column_name = 'priority'"""
+		before = frappe.db.sql(column_default)[0][0]
+		setter = make_property_setter("ToDo", "priority", "default", "High", "Text")
+		self.addCleanup(
+			lambda: frappe.delete_doc("Property Setter", setter.name) or frappe.clear_cache(doctype="ToDo")
+		)
+
+		frappe.db.updatedb("ToDo")
+
+		self.assertEqual(frappe.get_meta("ToDo").get_field("priority").default, "High")
+		self.assertEqual(frappe.db.sql(column_default)[0][0], before)
 
 	def test_truncate_empties_only_this_site(self):
 		name = self.insert_other_todo(f"kept-{frappe.generate_hash(length=8)}")
