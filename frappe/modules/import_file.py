@@ -122,37 +122,15 @@ def import_file_by_path(
 			docs = [docs]
 
 		for doc in docs:
-			with shared_meta(app) if (app := get_shared_meta_app(doc)) else nullcontext():
-				# modified timestamp in db, none if doctype's first import
-				db_modified_timestamp = frappe.db.get_value(doc["doctype"], doc["name"], "modified")
-				is_db_timestamp_latest = db_modified_timestamp and (
-					get_datetime(doc.get("modified")) <= get_datetime(db_modified_timestamp)
-				)
-
-				# board names are global, so an app's board never replaces a site's own
-				if (
-					not force
-					and doc["doctype"] == "Kanban Board"
-					and db_modified_timestamp
-					and frappe.db.get_value("Kanban Board", doc["name"], "is_standard") != "Yes"
-				):
-					print(f"Skipping {path}: a Kanban Board named {doc['name']} already exists on this site")
-					continue
-
-				if not force and db_modified_timestamp:
-					stored_hash = None
-					if doc["doctype"] == "DocType":
-						try:
-							stored_hash = frappe.db.get_value(doc["doctype"], doc["name"], "migration_hash")
-						except Exception:
-							pass
-
-					# if hash exists and is equal no need to update
-					if stored_hash and stored_hash == calculated_hash:
-						continue
-
-					# if hash doesn't exist, check if db timestamp is same as json timestamp, add hash if from doctype
-					if is_db_timestamp_latest and doc["doctype"] != "DocType":
+			must_import, is_db_timestamp_latest = get_import_state(doc, path, calculated_hash, force)
+			if not must_import:
+				continue
+			app = get_shared_meta_app(doc)
+			with shared_meta(app) if app else nullcontext():
+				# a site reads the shared rows of an app only after the app is installed on it
+				if app:
+					must_import, is_db_timestamp_latest = get_import_state(doc, path, calculated_hash, force)
+					if not must_import:
 						continue
 
 				import_doc(
@@ -181,6 +159,39 @@ def import_file_by_path(
 					update_modified(new_modified_timestamp, doc)
 
 	return imported
+
+
+def get_import_state(doc: dict, path: str, calculated_hash: str, force: bool) -> tuple[bool, bool]:
+	"""Whether the document must be imported, and whether the stored one is at least as new as the file."""
+	# modified timestamp in db, none if doctype's first import
+	db_modified_timestamp = frappe.db.get_value(doc["doctype"], doc["name"], "modified")
+	is_db_timestamp_latest = bool(db_modified_timestamp) and (
+		get_datetime(doc.get("modified")) <= get_datetime(db_modified_timestamp)
+	)
+	if force or not db_modified_timestamp:
+		return True, is_db_timestamp_latest
+
+	# board names are global, so an app's board never replaces a site's own
+	if (
+		doc["doctype"] == "Kanban Board"
+		and frappe.db.get_value("Kanban Board", doc["name"], "is_standard") != "Yes"
+	):
+		print(f"Skipping {path}: a Kanban Board named {doc['name']} already exists on this site")
+		return False, is_db_timestamp_latest
+
+	stored_hash = None
+	if doc["doctype"] == "DocType":
+		try:
+			stored_hash = frappe.db.get_value(doc["doctype"], doc["name"], "migration_hash")
+		except Exception:
+			pass
+
+	# if hash exists and is equal no need to update
+	if stored_hash and stored_hash == calculated_hash:
+		return False, is_db_timestamp_latest
+
+	# if hash doesn't exist, check if db timestamp is same as json timestamp, add hash if from doctype
+	return not (is_db_timestamp_latest and doc["doctype"] != "DocType"), is_db_timestamp_latest
 
 
 def read_doc_from_file(path):

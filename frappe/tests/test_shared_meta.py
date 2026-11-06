@@ -70,6 +70,13 @@ class TestSharedMeta(IntegrationTestCase):
 		self.assertEqual(self.get_tenants("ToDo"), [get_shared_tenant("frappe")])
 		self.assertIn("description", [field.fieldname for field in frappe.get_meta("ToDo").fields])
 
+	def test_reloading_an_unchanged_doctype_keeps_the_site_transaction(self):
+		frappe.reload_doc("desk", "doctype", "todo")
+		note = frappe.get_doc(doctype="Note", title=f"Test Reload {frappe.generate_hash(length=6)}").insert()
+		frappe.reload_doc("desk", "doctype", "todo")
+		frappe.db.rollback()
+		self.assertFalse(frappe.db.exists("Note", note.name))
+
 	def test_custom_rows_on_a_shared_doctype_belong_to_the_site(self):
 		link = frappe.get_doc(
 			doctype="DocType Link",
