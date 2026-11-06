@@ -78,7 +78,9 @@ def fetch_distinct_link_doctypes(doctype: str, fieldname: str):
 	doctypes = frappe.cache.get_value(key)
 
 	if doctypes is None:
-		doctypes = frappe.db.sql(f"""select distinct `{fieldname}` from `tab{doctype}`""", pluck=True)
+		# the query builder, not raw SQL: in a cell the field can be a Custom Field kept in `_custom`
+		table = frappe.qb.DocType(doctype)
+		doctypes = frappe.qb.from_(table).select(table[fieldname]).distinct().run(pluck=True)
 		frappe.cache.set_value(key, doctypes, expires_in_sec=12 * 60 * 60)
 
 	return doctypes
