@@ -194,7 +194,7 @@ def install_db(
 def install_cell_site(cell: str, admin_password=None):
 	"""Add the current site to a cell. The cell already has the database and the core tables."""
 	from frappe.cell import Cell
-	from frappe.database.postgres.site_registry import register_site
+	from frappe.database.postgres.site_registry import DOMAINS_TABLE, register_site
 	from frappe.database.postgres.site_roles import create_site_role
 	from frappe.database.postgres.tenancy import get_site_schema
 
@@ -205,6 +205,11 @@ def install_cell_site(cell: str, admin_password=None):
 	frappe.init(site, sites_path=sites_path)
 	frappe.connect()
 	with allow_shared_ddl():
+		if not frappe.db.sql("SELECT to_regclass(%s)", (DOMAINS_TABLE,), pluck=True)[0]:
+			frappe.throw(
+				_("Run bench upgrade-cell-roles {0} before you add a site to this cell").format(cell),
+				title=_("Cell Not Upgraded"),
+			)
 		role, password = create_site_role(owner, frappe.conf.tenant, get_site_schema())
 		register_site(site, frappe.conf.tenant)
 		frappe.db.commit()

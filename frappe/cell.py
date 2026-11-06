@@ -45,9 +45,7 @@ def owner_connection():
 def allow_shared_ddl():
 	"""For site logins, commit the current transaction before owner work and restore its connection."""
 	from frappe.database.postgres.shared_ddl_guard import ALLOW_SETTING
-	from frappe.database.postgres.site_registry import ensure_site_registry
-	from frappe.database.postgres.site_roles import setup_cell_roles, uses_site_role
-	from frappe.database.postgres.tenancy import ensure_tenant_tables
+	from frappe.database.postgres.site_roles import uses_site_role
 
 	if not is_multitenant() or frappe.flags.in_shared_ddl:
 		yield
@@ -59,9 +57,6 @@ def allow_shared_ddl():
 		frappe.flags.in_shared_ddl = True
 		try:
 			frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
-			setup_cell_roles(frappe.db.user)
-			ensure_site_registry()
-			ensure_tenant_tables()
 			yield
 			frappe.db.sql(f"RESET {ALLOW_SETTING}")
 		except Exception:
