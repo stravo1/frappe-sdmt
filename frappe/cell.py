@@ -69,6 +69,14 @@ def allow_shared_ddl():
 		frappe.db.commit()
 
 
+def is_changing_apps() -> bool:
+	"""Install, uninstall and migrate change the DocTypes that a cell site reads, also without DDL."""
+	flags = frappe.flags
+	return bool(
+		flags.in_install or flags.in_install_db or flags.in_uninstall or flags.in_migrate or flags.new_site
+	)
+
+
 def has_shared_meta() -> bool:
 	"""The cell stores standard DocType rows once for each app, not once for each site."""
 	return is_multitenant() and bool(frappe.conf.get("shared_meta"))

@@ -355,6 +355,15 @@ class TestCellIsolation(IntegrationTestCase):
 			with self.subTest(table=table):
 				self.assertEqual(frappe.db.table_exists(table.removeprefix("tab")), table in site_tables)
 
+	def test_the_cached_table_list_follows_a_new_doctype(self):
+		self.assertTrue(frappe.db.table_exists("ToDo"))
+		doctype = new_doctype().insert()
+		self.assertTrue(frappe.db.table_exists(doctype.name))
+		doctype.delete()
+		frappe.db.sql_ddl(f'DROP TABLE "tab{doctype.name}"')
+		self.assertFalse(frappe.db.table_exists(doctype.name))
+		self.assertEqual(frappe.db.get_tables(), frappe.db.get_site_tables(cached=False))
+
 	def test_conflict_targets_get_the_tenant_column(self):
 		self.assertEqual(
 			modify_query('insert into "tabSeries" (name) values (%s) on conflict (name) do nothing'),

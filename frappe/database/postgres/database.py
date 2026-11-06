@@ -12,7 +12,7 @@ from psycopg.types.numeric import FloatLoader
 from psycopg.types.string import TextLoader
 
 import frappe
-from frappe.cell import is_multitenant
+from frappe.cell import is_changing_apps, is_multitenant
 from frappe.database.database import CREATE_OR_DROP, DDL_QUERY_TYPES, Database
 from frappe.database.postgres.custom_values import CUSTOM_COLUMN
 from frappe.database.postgres.schema import PostgresTable
@@ -148,6 +148,12 @@ PG_TRANSFORM_PATTERN = re.compile(
 # tables from framework_postgres.sql, which every site of a cell has from the start
 # columns that a cell adds to tables, which documents and queries never name
 CELL_COLUMNS = frozenset((TENANT_COLUMN, CUSTOM_COLUMN))
+# the key that clear_global_cache deletes, so `clear_cache` reaches a cell site's table list
+SITE_TABLES_KEY = "db_tables"
+# a cell site's table list has the tables of its DocType rows, so a new or deleted row changes it without DDL
+DOCTYPE_ROW_CHANGE_PATTERN = re.compile(
+	r'^\s*(?:insert\s+into|delete\s+from)\s+["`]tabDocType["`]', re.IGNORECASE
+)
 CORE_TABLES = frozenset(
 	(
 		"tabDocField",
@@ -336,6 +342,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 	MAX_COLUMN_LENGTH = 63
 	default_port = "5432"
 	_transaction_has_schema_changes = False
+	_transaction_changes_site_tables = False
 	# admin connections set this: CREATE and DROP DATABASE can't run inside a transaction block
 	autocommit = False
 
@@ -535,6 +542,9 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 
 	# pylint: disable=W0221
 	def sql(self, query, values=EmptyQueryValues, *args, **kwargs):
+		if isinstance(query, str) and is_multitenant() and DOCTYPE_ROW_CHANGE_PATTERN.match(query):
+			self._transaction_changes_site_tables = True
+			frappe.client_cache.delete_value(SITE_TABLES_KEY)
 		return super().sql(modify_query(query), values, *args, **kwargs)
 
 	def _transform_query(self, query, values):
@@ -562,7 +572,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 	def get_tables(self, cached=True):
 		"""Return list of tables."""
 		if is_multitenant():
-			return self.get_site_tables()
+			return self.get_site_tables(cached=cached)
 
 		cache_key = f"db_tables::{self.db_schema}"
 		to_query = not cached
@@ -587,13 +597,17 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 
 		return tables
 
-	def get_site_tables(self) -> list[str]:
-		"""Tables of the DocTypes that this site has. Another site of the cell may have made more.
+	def get_site_tables(self, cached=True) -> list[str]:
+		"""Tables of the DocTypes that this site has. pg_class and an IN subquery keep it near 0.5 ms;
+		information_schema checks privileges row by row and took 100 ms.
 
-		Not cached: inserting a DocType row changes the result without any DDL. pg_class and an IN
-		subquery keep it near 1 ms; information_schema checks privileges row by row and took 100 ms.
-		"""
-		return self.sql(
+		Cached until DDL or `clear_cache`. Install, uninstall and migrate read it uncached, because they
+		change the DocTypes that the site reads without DDL. A table that another site's migrate adds is
+		missing here until this site's cache is cleared, as its meta is."""
+		cached = cached and not is_changing_apps()
+		if cached and (tables := frappe.client_cache.get_value(SITE_TABLES_KEY)):
+			return tables
+		tables = self.sql(
 			"""select c.relname
 			from pg_class c
 			where c.relnamespace in (select oid from pg_namespace where nspname in %(schemas)s)
@@ -606,11 +620,15 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			{"schemas": tuple(self.schemas), "core_tables": tuple(CORE_TABLES)},
 			pluck=True,
 		)
+		if cached:
+			frappe.client_cache.set_value(SITE_TABLES_KEY, tables)
+		return tables
 
 	def table_exists(self, doctype, cached=True):
-		"""In a cell, check the one table. Listing the site's tables for each call was the largest cost
-		of a new site."""
-		if not is_multitenant():
+		"""In a cell, outside install, uninstall and migrate, read the cached table list. Inside them, check
+		the one table: they change the list often, and listing it for each call was the largest cost of a
+		new site."""
+		if not is_multitenant() or (cached and not is_changing_apps()):
 			return super().table_exists(doctype, cached=cached)
 		table = f"tab{doctype}"
 		return bool(
@@ -632,14 +650,18 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 	def clear_db_table_cache(self, query_type: str):
 		"""Postgres DDL is transactional, so drop the schema caches on a rollback that follows DDL."""
 		if query_type in CREATE_OR_DROP:
-			frappe.client_cache.delete_keys("db_tables::*")
+			frappe.client_cache.delete_keys("db_tables*")
+		if query_type in ("commit", "rollback") and self._transaction_changes_site_tables:
+			# another process may have cached the list before this transaction ended
+			self._transaction_changes_site_tables = False
+			frappe.client_cache.delete_value(SITE_TABLES_KEY)
 		if query_type in DDL_QUERY_TYPES:
 			self._transaction_has_schema_changes = True
 		elif query_type == "commit":
 			self._transaction_has_schema_changes = False
 		elif query_type == "rollback" and self._transaction_has_schema_changes:
 			# stays set: a rollback to a savepoint keeps the DDL that ran before it
-			frappe.client_cache.delete_keys("db_tables::*")
+			frappe.client_cache.delete_keys("db_tables*")
 			frappe.client_cache.delete_keys("table_columns::*")
 
 	def get_db_table_columns(self, table) -> list[str]:
