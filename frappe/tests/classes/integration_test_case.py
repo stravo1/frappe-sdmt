@@ -40,6 +40,7 @@ class IntegrationTestCase(UnitTestCase):
 		if getattr(cls, "_integration_test_case_class_setup_done", None):
 			return
 		super().setUpClass()
+		recover_aborted_transaction()
 
 		# Site initialization
 		cls.TEST_SITE = getattr(frappe.local, "site", None) or cls.TEST_SITE
@@ -81,6 +82,7 @@ class IntegrationTestCase(UnitTestCase):
 		faulthandler.dump_traceback_later(STUCK_TEST_THRESHOLD, file=sys.__stderr__)
 		self.addCleanup(faulthandler.cancel_dump_traceback_later)
 		super().setUp()
+		recover_aborted_transaction()
 		# Add any per-test setup code here
 
 	def tearDown(self) -> None:
@@ -190,6 +192,20 @@ def _commit_watcher():
 
 	logger.warning("Transaction committed during tests.")
 	traceback.print_stack(limit=10)
+
+
+def recover_aborted_transaction():
+	"""A Postgres transaction that a failed query aborted rejects every later query, so one broken test
+	would fail all the tests after it with InFailedSqlTransaction. Nothing can rely on it, so roll it back."""
+	connection = getattr(getattr(frappe.local, "db", None), "_conn", None)
+	if frappe.db.db_type != "postgres" or connection is None:
+		return
+
+	from psycopg.pq import TransactionStatus
+
+	if connection.info.transaction_status == TransactionStatus.INERROR:
+		logger.warning("Rolled back a transaction that an earlier test left aborted.")
+		frappe.db.rollback()
 
 
 def _rollback_db():
