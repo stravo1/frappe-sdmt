@@ -33,7 +33,7 @@ from frappe.model import (
 )
 from frappe.model.docfield import supports_translation
 from frappe.model.document import RESERVED_KEYWORDS, Document, get_controller
-from frappe.model.meta import Meta
+from frappe.model.meta import Meta, get_table_meta
 from frappe.modules import get_doc_path, make_boilerplate
 from frappe.modules.import_file import get_file_path
 from frappe.permissions import ALL_USER_ROLE, AUTOMATIC_ROLES, SYSTEM_USER_ROLE
@@ -571,7 +571,7 @@ class DocType(Document):
 			self.setup_autoincrement_and_sequence()
 
 		try:
-			frappe.db.updatedb(self.name, Meta(self))
+			frappe.db.updatedb(self.name, get_table_meta(self))
 		except Exception as e:
 			print(f"\n\nThere was an issue while migrating the DocType: {self.name}\n")
 			raise e

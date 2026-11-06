@@ -90,6 +90,19 @@ def get_meta(doctype: "str | DocType", cached: bool = True) -> "_Meta":
 	return meta
 
 
+def get_table_meta(doctype: "str | DocType") -> "Meta":
+	"""The meta that a DocType's table is built from. In a cell all sites share a standard DocType's
+	table, so the site's Property Setters and Custom Fields stay out of it."""
+	from frappe.cell import is_multitenant
+
+	is_custom = (
+		doctype.custom if isinstance(doctype, Document) else frappe.db.get_value("DocType", doctype, "custom")
+	)
+	if is_multitenant() and not is_custom:
+		return SharedTableMeta(doctype)
+	return Meta(doctype)
+
+
 def clear_meta_cache(doctype: str = "*"):
 	key = f"doctype_meta::{doctype}"
 	if doctype == "*":
@@ -1139,3 +1152,15 @@ if typing.TYPE_CHECKING:
 
 # backward compatibility
 is_single = is_single_doctype
+
+
+class SharedTableMeta(Meta):
+	"""A standard DocType as its app defines it, without the site's customizations. Each site's migrate
+	must build the same shared table, and one site's changes must not change it for the others."""
+
+	def apply_property_setters(self):
+		pass
+
+	def add_custom_fields(self):
+		# a cell keeps a standard DocType's Custom Fields in the `_custom` column
+		pass

@@ -6,7 +6,7 @@ from frappe import _
 from frappe.cell import is_multitenant
 from frappe.database.postgres.tenancy import SITE_SCHEMA_PREFIX, TenantTable, get_site_schema
 from frappe.database.schema import NOT_NULL_TYPES, DbColumn, DBTable, get_definition
-from frappe.model.meta import Meta
+from frappe.model.meta import get_table_meta
 from frappe.utils import cint, cstr, flt
 from frappe.utils.defaults import get_not_null_defaults
 
@@ -104,24 +104,9 @@ def get_using_clause(column: DbColumn, column_type: str) -> str:
 DUPLICATE_KEY_PATTERN = re.compile(r"Key \((?:tenant, )?(.+?)\)=")
 
 
-class SharedTableMeta(Meta):
-	"""A standard DocType as its app defines it. In a cell all sites share its table, so one site's
-	Property Setters and Custom Fields must not change the columns, and each site's migrate must build
-	the same table."""
-
-	def apply_property_setters(self):
-		pass
-
-	def add_custom_fields(self):
-		# a cell keeps a standard DocType's Custom Fields in the `_custom` column
-		pass
-
-
 class PostgresTable(DBTable):
 	def __init__(self, doctype, meta=None):
-		if is_multitenant() and not (meta or frappe.get_meta(doctype)).custom:
-			meta = SharedTableMeta(doctype)
-		super().__init__(doctype, meta)
+		super().__init__(doctype, meta or get_table_meta(doctype))
 
 	def create(self):
 		varchar_len = frappe.db.VARCHAR_LEN
