@@ -25,8 +25,8 @@ BEGIN
 		RETURN;
 	END IF;
 	IF current_setting('{GUARD_SETTING}', true) = 'warn' THEN
-		RAISE WARNING 'frappe shared DDL in %: % on % | %',
-			current_database(), TG_TAG, changed, left(current_query(), 500);
+		RAISE WARNING 'frappe shared DDL in % tenant %: % on % | %', current_database(),
+			current_setting('frappe.tenant', true), TG_TAG, changed, left(current_query(), 500);
 	ELSE
 		RAISE EXCEPTION 'Shared tables change only in install-app and migrate: % on %', TG_TAG, changed;
 	END IF;
