@@ -177,13 +177,20 @@ def remove_site_domain(domain: str):
 	_domain_sites.pop(domain, None)
 
 
-def validate_cell_site_config(config: dict):
+def validate_cell_site_config(config: dict, shared_config: dict):
 	"""A cell site cannot run in developer mode. It writes into the app folder and changes standard DocTypes,
-	which every site of the cell shares. Develop apps on a classic site and deploy them with migrate."""
+	which every site of the cell shares. Develop apps on a classic site and deploy them with migrate.
+	Its encryption key is its own: from the common or cell config, every site would decrypt the others'
+	passwords."""
 	if config.get("developer_mode"):
 		raise frappe.ValidationError(
 			f"Site {frappe.local.site} is in cell {config['cell']} and cannot run in developer mode. "
 			"Set developer_mode to 0 in its site_config.json, or remove it from common_site_config.json."
+		)
+	if "encryption_key" in shared_config:
+		raise frappe.ValidationError(
+			f"Site {frappe.local.site} is in cell {config['cell']}, and its encryption_key must be its own. "
+			"Remove encryption_key from common_site_config.json and from the cell config."
 		)
 
 

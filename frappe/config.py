@@ -34,6 +34,8 @@ def _get_site_config(sites_path: str, site_path: str) -> _dict[str, Any]:
 	config: _dict[str, Any] = _dict()
 
 	common_config = get_common_site_config(sites_path)
+	# the layers below the site's own, which every site of a cell shares
+	shared_config = common_config
 
 	if sites_path:
 		config.update(common_config)
@@ -52,6 +54,7 @@ def _get_site_config(sites_path: str, site_path: str) -> _dict[str, Any]:
 
 				# the cell holds the database settings that all of its sites share
 				config.update(Cell(cell, sites_path).get_config())
+				shared_config = config.copy()
 			config.update(site_values)
 		elif frappe.local.site and not frappe.local.flags.new_site:
 			error_msg = f"{frappe.local.site} does not exist."
@@ -112,7 +115,7 @@ def _get_site_config(sites_path: str, site_path: str) -> _dict[str, Any]:
 	if config.get("cell"):
 		from frappe.cell import validate_cell_site_config
 
-		validate_cell_site_config(config)
+		validate_cell_site_config(config, shared_config)
 
 	return config
 

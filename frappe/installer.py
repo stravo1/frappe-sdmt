@@ -193,13 +193,21 @@ def install_db(
 
 def install_cell_site(cell: str, admin_password=None):
 	"""Add the current site to a cell. The cell already has the database and the core tables."""
+	from cryptography.fernet import Fernet
+
 	from frappe.cell import Cell
 	from frappe.database.postgres.site_registry import DOMAINS_TABLE, register_site
 	from frappe.database.postgres.site_roles import create_site_role
 	from frappe.database.postgres.tenancy import get_site_schema
 
 	owner = Cell(cell).get_config()["db_user"]
-	make_site_config(site_config={"cell": cell, "tenant": frappe.generate_hash(length=16)})
+	make_site_config(
+		site_config={
+			"cell": cell,
+			"tenant": frappe.generate_hash(length=16),
+			"encryption_key": Fernet.generate_key().decode(),
+		}
+	)
 	site, sites_path = frappe.local.site, frappe.local.sites_path
 	frappe.destroy()
 	frappe.init(site, sites_path=sites_path)

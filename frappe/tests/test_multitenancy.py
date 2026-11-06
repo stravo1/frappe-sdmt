@@ -366,12 +366,12 @@ class TestCellIsolation(IntegrationTestCase):
 class TestCellSiteConfig(IntegrationTestCase):
 	"""Runs on any site: it builds a cell site's config in a temporary sites folder."""
 
-	def get_config(self, common: dict, site: dict) -> dict:
+	def get_config(self, common: dict, site: dict, cell: dict | None = None) -> dict:
 		sites_path = tempfile.mkdtemp()
 		self.addCleanup(shutil.rmtree, sites_path)
 		files = {
 			"common_site_config.json": common,
-			"cells/cell9.json": {"db_type": "postgres", "db_name": "sdmt_cell9"},
+			"cells/cell9.json": {"db_type": "postgres", "db_name": "sdmt_cell9", **(cell or {})},
 			"cell9-a/site_config.json": {"cell": "cell9", "tenant": "t9", **site},
 		}
 		for name, values in files.items():
@@ -387,3 +387,11 @@ class TestCellSiteConfig(IntegrationTestCase):
 					self.get_config(common, site)
 
 		self.assertEqual(self.get_config({"developer_mode": 1}, {"developer_mode": 0}).db_name, "sdmt_cell9")
+
+	def test_cell_site_refuses_a_shared_encryption_key(self):
+		for common, cell in (({"encryption_key": "shared"}, {}), ({}, {"encryption_key": "shared"})):
+			with self.subTest(common=common, cell=cell):
+				with self.assertRaisesRegex(frappe.ValidationError, "encryption_key must be its own"):
+					self.get_config(common, {"encryption_key": "own"}, cell)
+
+		self.assertEqual(self.get_config({}, {"encryption_key": "own"}).encryption_key, "own")
