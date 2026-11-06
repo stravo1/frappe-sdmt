@@ -34,6 +34,16 @@ def allow_shared_ddl():
 	frappe.db.sql(f"RESET {ALLOW_SETTING}")
 
 
+def validate_cell_site_config(config: dict):
+	"""A cell site cannot run in developer mode. It writes into the app folder and changes standard DocTypes,
+	which every site of the cell shares. Develop apps on a classic site and deploy them with migrate."""
+	if config.get("developer_mode"):
+		raise frappe.ValidationError(
+			f"Site {frappe.local.site} is in cell {config['cell']} and cannot run in developer mode. "
+			"Set developer_mode to 0 in its site_config.json, or remove it from common_site_config.json."
+		)
+
+
 def assert_not_multitenant(action: str):
 	"""Stop a database-wide operation that would act on every site in the cell."""
 	if is_multitenant():

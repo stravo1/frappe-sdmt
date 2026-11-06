@@ -1,6 +1,8 @@
 import datetime
 import json
 import os
+import shutil
+import tempfile
 from unittest import skipUnless
 
 import psycopg
@@ -283,3 +285,29 @@ class TestCellIsolation(IntegrationTestCase):
 			'insert into "tabSeries" (name) values (%s) on conflict ("tenant", name) do nothing',
 		)
 		self.assertEqual(modify_query("select 'on conflict (name)'"), "select 'on conflict (name)'")
+
+
+class TestCellSiteConfig(IntegrationTestCase):
+	"""Runs on any site: it builds a cell site's config in a temporary sites folder."""
+
+	def get_config(self, common: dict, site: dict) -> dict:
+		sites_path = tempfile.mkdtemp()
+		self.addCleanup(shutil.rmtree, sites_path)
+		files = {
+			"common_site_config.json": common,
+			"cells/cell9.json": {"db_type": "postgres", "db_name": "sdmt_cell9"},
+			"cell9-a/site_config.json": {"cell": "cell9", "tenant": "t9", **site},
+		}
+		for name, values in files.items():
+			os.makedirs(os.path.dirname(os.path.join(sites_path, name)), exist_ok=True)
+			with open(os.path.join(sites_path, name), "w") as config_file:
+				json.dump(values, config_file)
+		return frappe.get_site_config(sites_path, os.path.join(sites_path, "cell9-a"), cached=False)
+
+	def test_cell_site_refuses_developer_mode(self):
+		for common, site in (({"developer_mode": 1}, {}), ({}, {"developer_mode": 1})):
+			with self.subTest(common=common, site=site):
+				with self.assertRaisesRegex(frappe.ValidationError, "developer mode"):
+					self.get_config(common, site)
+
+		self.assertEqual(self.get_config({"developer_mode": 1}, {"developer_mode": 0}).db_name, "sdmt_cell9")

@@ -109,6 +109,11 @@ def _get_site_config(sites_path: str, site_path: str) -> _dict[str, Any]:
 				print(f"Config hook {hook} failed")
 				traceback.print_exc()
 
+	if config.get("cell"):
+		from frappe.cell import validate_cell_site_config
+
+		validate_cell_site_config(config)
+
 	return config
 
 
