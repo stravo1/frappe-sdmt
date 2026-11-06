@@ -344,6 +344,17 @@ class TestCellIsolation(IntegrationTestCase):
 		self.assertNotIn("tenant", frappe.db.get_table_columns("ToDo"))
 		self.assertNotIn("tenant", frappe.get_doc(doctype="ToDo", description="x").insert().as_dict())
 
+	def test_table_exists_agrees_with_the_site_tables(self):
+		site_tables = set(frappe.db.get_site_tables())
+		shared_tables = frappe.db.sql(
+			"""SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace
+			AND relkind IN ('r', 'p') AND relname LIKE 'tab%%'""",
+			pluck=True,
+		)
+		for table in [*shared_tables, "tabNo Such DocType"]:
+			with self.subTest(table=table):
+				self.assertEqual(frappe.db.table_exists(table.removeprefix("tab")), table in site_tables)
+
 	def test_conflict_targets_get_the_tenant_column(self):
 		self.assertEqual(
 			modify_query('insert into "tabSeries" (name) values (%s) on conflict (name) do nothing'),

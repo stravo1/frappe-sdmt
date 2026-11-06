@@ -607,6 +607,28 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			pluck=True,
 		)
 
+	def table_exists(self, doctype, cached=True):
+		"""In a cell, check the one table. Listing the site's tables for each call was the largest cost
+		of a new site."""
+		if not is_multitenant():
+			return super().table_exists(doctype, cached=cached)
+		table = f"tab{doctype}"
+		return bool(
+			self.sql(
+				"""select 1 from pg_class c
+				where c.relnamespace in (select oid from pg_namespace where nspname in %(schemas)s)
+					and c.relkind in ('r', 'p') and c.relname = %(table)s
+					and (%(table)s in %(core_tables)s
+						or exists (select 1 from "tabDocType" d where d.name = %(doctype)s))""",
+				{
+					"schemas": tuple(self.schemas),
+					"core_tables": tuple(CORE_TABLES),
+					"table": table,
+					"doctype": doctype,
+				},
+			)
+		)
+
 	def clear_db_table_cache(self, query_type: str):
 		"""Postgres DDL is transactional, so drop the schema caches on a rollback that follows DDL."""
 		if query_type in CREATE_OR_DROP:
