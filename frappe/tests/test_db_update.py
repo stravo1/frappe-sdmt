@@ -119,11 +119,11 @@ class TestDBUpdate(IntegrationTestCase):
 					JOIN pg_class i ON i.oid = ix.indexrelid
 					JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
 				WHERE
-					t.relname = %s
+					t.oid = to_regclass(%s)
 					AND a.attname = %s
 					AND ix.indisunique = true
 				""",
-				(f"tab{doctype}", field),
+				(f'"tab{doctype}"', field),
 				as_dict=1,
 			)
 		elif frappe.db.db_type == "mariadb":

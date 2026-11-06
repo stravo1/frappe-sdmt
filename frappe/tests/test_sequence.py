@@ -1,7 +1,11 @@
+from unittest import skipIf
+
 import frappe
+from frappe.cell import is_multitenant
 from frappe.tests import IntegrationTestCase
 
 
+@skipIf(is_multitenant(), "a cell makes no sequences: each site counts its names in tabSeries")
 class TestSequence(IntegrationTestCase):
 	def generate_sequence_name(self) -> str:
 		return self._testMethodName + "_" + frappe.generate_hash(length=5)

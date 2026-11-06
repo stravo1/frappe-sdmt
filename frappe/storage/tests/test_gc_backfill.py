@@ -109,7 +109,7 @@ class TestCollectGarbage(IntegrationTestCase):
 	def test_incomplete_reference_discovery_deletes_nothing_and_still_expires_uploads(self):
 		cases = {
 			"no File Blob table": (
-				patch("frappe.database.database.Database.table_exists", return_value=False),
+				patch.object(frappe.db, "table_exists", return_value=False),
 				0,
 			),
 			"discovery error": (
