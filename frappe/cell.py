@@ -173,6 +173,9 @@ class Cell:
 			frappe.destroy()
 
 		# written last: a failed run leaves no config, and setup_database drops a leftover database
+		self.save_config(config)
+
+	def save_config(self, config: dict):
 		os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
 		with open(self.config_path, "w") as config_file:
 			json.dump(config, config_file, indent=1)
@@ -245,23 +248,49 @@ class Cell:
 	def secure_database(self):
 		"""Steps that only a superuser can do: revoke set_config, so SQL cannot change frappe.tenant (Frappe
 		sets it with SET, which site SQL cannot run), and add the guard against runtime DDL on shared tables."""
-		from frappe.database import get_db
 		from frappe.database.postgres.shared_ddl_guard import install_shared_ddl_guard
 
-		root_db = get_db(
-			socket=frappe.conf.db_socket,
-			host=frappe.conf.db_host,
-			port=frappe.conf.db_port,
-			user=frappe.flags.root_login,
-			password=frappe.flags.root_password,
-			cur_db_name=frappe.conf.db_name,
-		)
+		root_db = self.get_root_connection(frappe.flags.root_login, frappe.flags.root_password)
 		try:
 			root_db.sql(f"REVOKE EXECUTE ON FUNCTION {SET_CONFIG_FUNCTION} FROM PUBLIC")
 			install_shared_ddl_guard(root_db)
 			root_db.commit()
 		finally:
 			root_db.close()
+
+	def get_root_connection(self, root_login: str, root_password: str):
+		"""A superuser connection to the cell database, from `frappe.conf`. Row-level security does not limit it."""
+		from frappe.database import get_db
+
+		return get_db(
+			socket=frappe.conf.db_socket,
+			host=frappe.conf.db_host,
+			port=frappe.conf.db_port,
+			user=root_login,
+			password=root_password,
+			cur_db_name=frappe.conf.db_name,
+		)
+
+	def share_meta(self, root_login: str, root_password: str) -> int:
+		"""Replace the sites' copies of standard DocType rows with shared rows, and turn on shared meta.
+		Returns the number of DocTypes moved."""
+		from frappe.database.postgres.shared_ddl_guard import ALLOW_SETTING
+		from frappe.database.postgres.tenancy import move_meta_to_shared_rows
+
+		self.upgrade_roles(root_login, root_password)
+		config = self.get_config()
+		frappe.init("", sites_path=self.sites_path)
+		frappe.conf.update(config)
+		frappe.local.system_settings = frappe._dict(time_zone="UTC")
+		try:
+			frappe.local.db = self.get_root_connection(root_login, root_password)
+			frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
+			moved = move_meta_to_shared_rows()
+			frappe.db.commit()
+		finally:
+			frappe.destroy()
+		self.save_config(config | {"shared_meta": 1})
+		return moved
 
 
 def register_site(site: str):

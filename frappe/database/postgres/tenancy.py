@@ -223,6 +223,58 @@ class TenantTable:
 			(self.quoted_name,),
 		)
 
+	@property
+	def meta_conditions(self) -> sql.Composable:
+		"""Rows of a standard DocType: the DocType itself, or its children that came from the app file."""
+		conditions = [sql.SQL("t.custom = 0")] if self.has_column("custom") else []
+		if self.table_name != "tabDocType":
+			conditions.append(sql.SQL("t.parenttype = 'DocType'"))
+		return sql.SQL(" AND ").join(conditions)
+
+	@property
+	def doctype_column(self) -> sql.Identifier:
+		return sql.Identifier("t", "name" if self.table_name == "tabDocType" else "parent")
+
+	def copy_to_shared_rows(self):
+		columns = frappe.db.sql(
+			"""SELECT attname FROM pg_attribute WHERE attrelid = to_regclass(%s)
+			AND attnum > 0 AND NOT attisdropped AND attname <> %s ORDER BY attnum""",
+			(self.quoted_name, TENANT_COLUMN),
+			pluck=True,
+		)
+		frappe.db.sql(
+			sql.SQL(
+				"INSERT INTO {table} ({tenant}, {columns}) SELECT s.shared_tenant, {source_columns} "
+				"FROM {table} t JOIN shared_source s ON t.{tenant} = s.source AND {doctype} = s.name "
+				"WHERE {conditions}"
+			)
+			.format(
+				table=sql.Identifier(self.table_name),
+				tenant=sql.Identifier(TENANT_COLUMN),
+				columns=sql.SQL(", ").join(map(sql.Identifier, columns)),
+				source_columns=sql.SQL(", ").join(sql.Identifier("t", column) for column in columns),
+				doctype=self.doctype_column,
+				conditions=self.meta_conditions,
+			)
+			.as_string()
+		)
+
+	def delete_site_copies(self):
+		frappe.db.sql(
+			sql.SQL(
+				"DELETE FROM {table} t WHERE t.{tenant} NOT LIKE %s AND {conditions} AND {doctype} IN "
+				'(SELECT name FROM "tabDocType" WHERE {tenant} LIKE %s)'
+			)
+			.format(
+				table=sql.Identifier(self.table_name),
+				tenant=sql.Identifier(TENANT_COLUMN),
+				doctype=self.doctype_column,
+				conditions=self.meta_conditions,
+			)
+			.as_string(),
+			(f"{SHARED_TENANT_PREFIX}%",) * 2,
+		)
+
 	@staticmethod
 	def get_column_list(columns: list[str]) -> str:
 		return ", ".join(f'"{column}"' for column in [TENANT_COLUMN, *columns])
@@ -255,3 +307,24 @@ def delete_tenant(tenant: str):
 		.format(sql.Identifier(get_site_schema(tenant)))
 		.as_string()
 	)
+
+
+def move_meta_to_shared_rows() -> int:
+	"""As a superuser: replace the sites' copies of standard DocType rows with the rows of each app,
+	taken from the newest copy. A DocType whose module has no Module Def keeps its copies."""
+	shared = f"{SHARED_TENANT_PREFIX}%"
+	frappe.db.sql(
+		"""CREATE TEMP TABLE shared_source ON COMMIT DROP AS
+		SELECT DISTINCT ON (d.name) d.tenant AS source, d.name, %s || m.app_name AS shared_tenant
+		FROM "tabDocType" d JOIN "tabModule Def" m ON m.tenant = d.tenant AND m.name = d.module
+		WHERE d.custom = 0 AND d.tenant NOT LIKE %s
+		AND NOT EXISTS (SELECT 1 FROM "tabDocType" s WHERE s.name = d.name AND s.tenant LIKE %s)
+		ORDER BY d.name, d.modified DESC""",
+		(SHARED_TENANT_PREFIX, shared, shared),
+	)
+	tables = [TenantTable(table_name) for table_name in sorted(META_TABLES)]
+	for table in tables:
+		table.copy_to_shared_rows()
+	for table in tables:
+		table.delete_site_copies()
+	return frappe.db.sql("SELECT count(*) FROM shared_source")[0][0]

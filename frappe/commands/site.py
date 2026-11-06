@@ -185,6 +185,20 @@ def new_cell(
 	click.secho(f"Cell {cell} created. Add sites with: bench new-site <site> --cell {cell}", fg="green")
 
 
+@click.command("share-cell-meta")
+@click.argument("cell")
+@click.option("--db-root-username", required=True, help="Postgres superuser")
+@click.option("--db-root-password", default="", help="Password of the Postgres superuser")
+def share_cell_meta(cell, db_root_username, db_root_password):
+	"Store the standard DocType rows of an existing cell once for each app, not once for each site"
+	from frappe.cell import Cell
+
+	moved = Cell(cell, sites_path=".").share_meta(db_root_username, db_root_password)
+	click.secho(
+		frappe._("Cell {0} shares the rows of {1} standard DocTypes.").format(cell, moved), fg="green"
+	)
+
+
 @click.command("upgrade-cell-roles")
 @click.argument("cell")
 @click.option("--db-root-username", required=True, help="Postgres superuser")
@@ -1866,6 +1880,7 @@ def sync_desktop_icons(context: CliCtxObj):
 
 commands = [
 	new_cell,
+	share_cell_meta,
 	upgrade_cell_roles,
 	suspend_site,
 	resume_site,
