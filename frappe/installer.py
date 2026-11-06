@@ -215,6 +215,19 @@ def install_cell_site(cell: str, admin_password=None):
 	frappe.conf.admin_password = admin_password or frappe.conf.admin_password
 
 
+def drop_cell_site():
+	"""Delete the current site's rows, site schema and login role from its cell."""
+	from frappe.database.postgres.site_roles import drop_site_role, uses_site_role
+	from frappe.database.postgres.tenancy import delete_tenant
+
+	role = frappe.conf.db_user if uses_site_role() else None
+	with allow_shared_ddl():
+		delete_tenant(frappe.conf.tenant)
+		if role:
+			drop_site_role(role)
+		frappe.db.commit()
+
+
 def find_org(org_repo: str) -> tuple[str, str]:
 	"""find the org a repo is in
 

@@ -1,6 +1,7 @@
 import json
 import os
 from unittest import skipUnless
+from unittest.mock import patch
 
 import psycopg
 from psycopg import sql
@@ -8,11 +9,17 @@ from psycopg import sql
 import frappe
 from frappe.cell import Cell, allow_shared_ddl
 from frappe.core.doctype.doctype.test_doctype import new_doctype
-from frappe.database.postgres.site_roles import get_cell_owner, uses_site_role
+from frappe.database.postgres.site_roles import (
+	create_site_role,
+	drop_site_role,
+	get_cell_owner,
+	uses_site_role,
+)
 from frappe.database.postgres.tenancy import get_site_schema
 from frappe.desk.doctype.system_console.system_console import execute_code
+from frappe.installer import drop_cell_site
 from frappe.tests import IntegrationTestCase
-from frappe.tests.test_multitenancy import get_other_site_of_cell
+from frappe.tests.test_multitenancy import connect_to_cell, get_other_site_of_cell
 
 
 @skipUnless(uses_site_role(), "needs a cell site that logs in as its own role")
@@ -254,3 +261,46 @@ class TestSiteRoles(IntegrationTestCase):
 				JOIN pg_roles member ON member.oid = membership.member WHERE member.rolname = current_user"""),
 			((f"{get_cell_owner()}_sites", True, False),),
 		)
+
+	def test_drop_cell_site_leaves_no_row_schema_or_role(self):
+		tenant = frappe.generate_hash(length=16)
+		with patch.dict(frappe.conf, {"tenant": tenant}), allow_shared_ddl():
+			role, _password = create_site_role(get_cell_owner(), tenant, get_site_schema(tenant))
+			frappe.get_doc(doctype="ToDo", description="dropped site").db_insert()
+			frappe.db.sql(f'CREATE TABLE "{get_site_schema(tenant)}"."tabDropped" (name varchar(140))')
+		with connect_to_cell(tenant) as owner:
+			self.assertEqual(self.count_rows_of_tenant(owner, tenant), 1)
+
+		with patch.dict(frappe.conf, {"tenant": tenant, "db_user": role}):
+			drop_cell_site()
+
+		with connect_to_cell(tenant) as owner:
+			self.assertEqual(self.count_rows_of_tenant(owner, tenant), 0)
+			self.assertIsNone(owner.execute("SELECT to_regrole(%s)", (role,)).fetchone()[0])
+			self.assertIsNone(
+				owner.execute("SELECT to_regnamespace(%s)", (get_site_schema(tenant),)).fetchone()[0]
+			)
+			self.assertFalse(
+				owner.execute("SELECT 1 FROM frappe_cell.site_roles WHERE tenant = %s", (tenant,)).fetchone()
+			)
+
+	def count_rows_of_tenant(self, owner: psycopg.Connection, tenant: str) -> int:
+		tables = owner.execute(
+			"""SELECT c.relname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
+			AND a.attname = 'tenant' AND NOT a.attisdropped"""
+		).fetchall()
+		return sum(
+			owner.execute(
+				sql.SQL("SELECT count(*) FROM {} WHERE tenant = %s").format(sql.Identifier(table)), (tenant,)
+			).fetchone()[0]
+			for (table,) in tables
+		)
+
+	def test_drop_site_role_refuses_the_cell_owner(self):
+		with (
+			self.assertRaisesRegex(frappe.ValidationError, "is not the login role of a site"),
+			allow_shared_ddl(),
+		):
+			drop_site_role(get_cell_owner())
+		self.assertTrue(frappe.db.sql("SELECT to_regrole(%s)", (get_cell_owner(),))[0][0])

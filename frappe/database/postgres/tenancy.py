@@ -22,9 +22,9 @@ INDEX_COLUMNS_PATTERN = re.compile(r"(USING \w+ \()")
 SITE_SCHEMA_PREFIX = "t_"
 
 
-def get_site_schema() -> str:
+def get_site_schema(tenant: str | None = None) -> str:
 	"""The schema for the current site's custom DocType tables. `search_path` puts it after `public`."""
-	return f"{SITE_SCHEMA_PREFIX}{frappe.conf.tenant}"
+	return f"{SITE_SCHEMA_PREFIX}{tenant or frappe.conf.tenant}"
 
 
 class TenantTable:
@@ -189,3 +189,26 @@ def ensure_tenant_tables(table_names: list[str] | None = None):
 	"""Bring the given tables, or every table in the schema, into the multi-tenant shape."""
 	for table_name in table_names or frappe.db.get_tables(cached=False):
 		TenantTable(table_name).ensure()
+
+
+def delete_tenant(tenant: str):
+	"""Delete the tenant's rows in every shared table, and its site schema."""
+	tables = frappe.db.sql(
+		"""SELECT c.relname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+		WHERE c.relnamespace = to_regnamespace(%s) AND c.relkind IN ('r', 'p')
+		AND a.attname = %s AND NOT a.attisdropped""",
+		(frappe.db.db_schema, TENANT_COLUMN),
+		pluck=True,
+	)
+	for table in tables:
+		frappe.db.sql(
+			sql.SQL("DELETE FROM {} WHERE {} = %s")
+			.format(sql.Identifier(table), sql.Identifier(TENANT_COLUMN))
+			.as_string(),
+			(tenant,),
+		)
+	frappe.db.sql(
+		sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE")
+		.format(sql.Identifier(get_site_schema(tenant)))
+		.as_string()
+	)

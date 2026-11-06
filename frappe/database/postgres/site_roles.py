@@ -87,6 +87,15 @@ def create_site_role(owner: str, tenant: str, site_schema: str) -> tuple[str, st
 	return role, password
 
 
+def drop_site_role(role: str):
+	"""As the cell owner: drop a site's login role, what it owns, and its mapping row."""
+	if not frappe.db.sql(f"DELETE FROM {ROLE_MAP} WHERE role_name = %s RETURNING role_name", (role,)):
+		frappe.throw(_("{0} is not the login role of a site").format(role), title=_("Invalid Role"))
+	identifier = sql.Identifier(role)
+	frappe.db.sql(sql.SQL("DROP OWNED BY {}").format(identifier).as_string())
+	frappe.db.sql(sql.SQL("DROP ROLE {}").format(identifier).as_string())
+
+
 def uses_site_role() -> bool:
 	"""New cell sites log in as their own role. Sites made before site roles log in as the cell owner."""
 	from frappe.cell import is_multitenant

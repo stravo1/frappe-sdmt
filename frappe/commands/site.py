@@ -1197,6 +1197,7 @@ def _drop_site(
 	no_backup=False,
 ):
 	from frappe.database import drop_user_and_database
+	from frappe.installer import drop_cell_site
 	from frappe.utils.backups import scheduled_backup
 
 	frappe.init(site)
@@ -1221,12 +1222,14 @@ def _drop_site(
 			click.echo("\n".join(messages))
 			sys.exit(1)
 
-	click.secho("Dropping site database and user", fg="green")
-
-	frappe.flags.root_login = db_root_username
-	frappe.flags.root_password = db_root_password
-
-	drop_user_and_database(frappe.conf.db_name, frappe.conf.db_user)
+	if frappe.conf.get("cell"):
+		click.secho(f"Deleting the rows, schema and role of {site} from cell {frappe.conf.cell}", fg="green")
+		drop_cell_site()
+	else:
+		click.secho("Dropping site database and user", fg="green")
+		frappe.flags.root_login = db_root_username
+		frappe.flags.root_password = db_root_password
+		drop_user_and_database(frappe.conf.db_name, frappe.conf.db_user)
 
 	archived_sites_path = archived_sites_path or os.path.join(
 		frappe.utils.get_bench_path(), "archived", "sites"
