@@ -286,6 +286,8 @@ class Cell:
 			"db_user": db_name,
 			"db_password": db_password,
 			"shared_meta": 1,
+			# the sites of a cell share the queues, so one site cannot fill them
+			"max_queued_jobs_per_site": 200,
 		}
 		config |= {key: value for key, value in db_settings.items() if value}
 

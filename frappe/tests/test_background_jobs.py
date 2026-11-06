@@ -25,6 +25,8 @@ from frappe.utils.background_jobs import (
 	get_queue,
 	get_queues_timeout,
 	get_redis_conn,
+	get_site_queue_key,
+	remove_from_site_queue,
 )
 
 
@@ -93,6 +95,24 @@ class TestBackgroundJobs(IntegrationTestCase):
 
 		# lesser is earlier
 		self.assertTrue(high_priority_job.get_position() < low_priority_job.get_position())
+
+	@patch.object(Queue, "enqueue_call")
+	def test_a_site_cannot_queue_more_jobs_than_its_quota(self, _enqueue_call):
+		connection, key = get_redis_conn(), get_site_queue_key(frappe.local.site)
+		connection.delete(key)
+		self.addCleanup(connection.delete, key)
+
+		with patch.dict(frappe.conf, {"max_queued_jobs_per_site": 2}):
+			frappe.enqueue("frappe.handler.ping", queue="short", job_id="quota-1")
+			frappe.enqueue("frappe.handler.ping", queue="short", job_id="quota-2")
+			with self.assertRaises(frappe.QueueOverloaded):
+				frappe.enqueue("frappe.handler.ping", queue="short", job_id="quota-3")
+
+			started = Job(create_job_id("quota-1"), connection=connection)
+			with patch("frappe.utils.background_jobs.get_current_job", return_value=started):
+				remove_from_site_queue(frappe.local.site)
+			frappe.enqueue("frappe.handler.ping", queue="short", job_id="quota-3")
+		self.assertEqual(connection.zcard(key), 2)
 
 	def test_deduplicated_enqueue_runs_directly_in_migrate_without_redis(self):
 		calls = []

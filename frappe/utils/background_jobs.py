@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import redis
 from redis.exceptions import BusyLoadingError, ConnectionError
-from rq import Callback, Queue, Retry, Worker
+from rq import Callback, Queue, Retry, Worker, get_current_job
 from rq.defaults import DEFAULT_WORKER_TTL
 from rq.exceptions import DeserializationError, InvalidJobOperation, NoSuchJobError
 from rq.job import Job, JobStatus
@@ -37,6 +37,8 @@ from frappe.utils.redis_queue import RedisQueue
 RQ_JOB_FAILURE_TTL = 7 * 24 * 60 * 60  # 7 days instead of 1 year (default)
 RQ_FAILED_JOBS_LIMIT = 1000  # Only keep these many recent failed jobs around
 RQ_RESULTS_TTL = 10 * 60
+# a job id counts against its site's quota until a worker starts it, or for this long
+SITE_QUEUE_ENTRY_TTL = 24 * 60 * 60
 
 RQ_MAX_JOBS = 5000  # Restart NOFORK workers after every N number of jobs
 RQ_MAX_JOBS_JITTER = 50  # Random difference in max jobs to avoid restarting at same time
@@ -251,6 +253,7 @@ def enqueue(
 		at_front = True
 
 	def enqueue_call():
+		add_to_site_queue(q, job_id)
 		return q.enqueue_call(
 			"frappe.utils.background_jobs.execute_job",
 			on_success=Callback(func=on_success) if on_success else None,
@@ -321,6 +324,7 @@ def _execute_job(site, method, event, job_name, kwargs, user=None, is_async=True
 	if is_async:
 		frappe.init(site, force=True, is_job=True)
 		frappe.connect()
+		remove_from_site_queue(site)
 		if os.environ.get("CI"):
 			from frappe.tests.utils import toggle_test_mode
 
@@ -862,6 +866,40 @@ def _check_queue_size(q: Queue):
 			exc=frappe.QueueOverloaded,
 			primary_action=primary_action if frappe.has_permission("System Health Report") else None,
 		)
+
+
+def get_site_queue_key(site: str) -> str:
+	return f"{get_bench_id()}:site-queued-jobs:{site}"
+
+
+def add_to_site_queue(q: Queue, job_id: str):
+	"""Count the site's queued jobs against `max_queued_jobs_per_site`. The sites of a cell share the
+	queues, so one site cannot fill them."""
+	limit = cint(frappe.conf.max_queued_jobs_per_site)
+	if not limit:
+		return
+	key, now = get_site_queue_key(frappe.local.site), time.time()
+	pipeline = q.connection.pipeline()
+	pipeline.zremrangebyscore(key, 0, now - SITE_QUEUE_ENTRY_TTL)
+	pipeline.zcard(key)
+	queued = pipeline.execute()[1]
+	if queued >= limit:
+		frappe.throw(
+			_("This site has {0} queued background jobs, its limit. Please retry after some time.").format(
+				queued
+			),
+			title=_("Queue Overloaded"),
+			exc=frappe.QueueOverloaded,
+		)
+	pipeline.zadd(key, {job_id: now})
+	pipeline.expire(key, SITE_QUEUE_ENTRY_TTL)
+	pipeline.execute()
+
+
+def remove_from_site_queue(site: str):
+	"""A started job no longer counts against its site's quota."""
+	if cint(frappe.conf.max_queued_jobs_per_site) and (job := get_current_job()):
+		job.connection.zrem(get_site_queue_key(site), job.id)
 
 
 @site_cache(ttl=10 * 60)
