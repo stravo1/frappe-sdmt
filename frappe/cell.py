@@ -1,15 +1,21 @@
 import json
 import os
+import time
 from contextlib import contextmanager, nullcontext
 
+import psycopg
 from psycopg import sql
 
 import frappe
 from frappe import _
 
 CELLS_FOLDER = "cells"
-REGISTRY_TABLE = "__Cell Site"
 SET_CONFIG_FUNCTION = "pg_catalog.set_config(text, text, boolean)"
+OLD_REGISTRY_TABLE = "__Cell Site"
+# each process keeps a looked-up domain, or a miss, this long, so unknown hosts do not reach the cells
+DOMAIN_LOOKUP_SECONDS = 60
+DOMAIN_LOOKUP_LIMIT = 10_000
+_domain_sites: dict[str, tuple[str | None, float]] = {}
 
 
 def is_multitenant() -> bool:
@@ -39,6 +45,7 @@ def owner_connection():
 def allow_shared_ddl():
 	"""For site logins, commit the current transaction before owner work and restore its connection."""
 	from frappe.database.postgres.shared_ddl_guard import ALLOW_SETTING
+	from frappe.database.postgres.site_registry import ensure_site_registry
 	from frappe.database.postgres.site_roles import setup_cell_roles, uses_site_role
 	from frappe.database.postgres.tenancy import ensure_tenant_tables
 
@@ -53,6 +60,7 @@ def allow_shared_ddl():
 		try:
 			frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
 			setup_cell_roles(frappe.db.user)
+			ensure_site_registry()
 			ensure_tenant_tables()
 			yield
 			frappe.db.sql(f"RESET {ALLOW_SETTING}")
@@ -111,6 +119,58 @@ def set_site_suspended(suspended: bool):
 		set_site_role_login(frappe.conf.db_user, can_login=not suspended)
 
 
+def get_site_for_host(host: str, sites_path: str) -> str:
+	"""The site of a request: the folder named like the host, else the site of that domain in a cell's
+	registry. A host found nowhere keeps its name, which `frappe.init` then refuses."""
+	from frappe.utils import get_site_name
+
+	name = get_site_name(host)
+	if os.path.isdir(os.path.join(sites_path, name)):
+		return name
+	return find_domain_site(name.lower(), sites_path) or name
+
+
+def find_domain_site(domain: str, sites_path: str) -> str | None:
+	site, expires = _domain_sites.get(domain, (None, 0.0))
+	if expires > time.monotonic():
+		return site
+	site = next(filter(None, (cell.get_domain_site(domain) for cell in Cell.get_cells(sites_path))), None)
+	if len(_domain_sites) >= DOMAIN_LOOKUP_LIMIT:
+		_domain_sites.clear()
+	_domain_sites[domain] = (site, time.monotonic() + DOMAIN_LOOKUP_SECONDS)
+	return site
+
+
+def add_site_domain(domain: str):
+	"""Route requests for the domain to the current site of a cell."""
+	from frappe.database.postgres.site_registry import add_domain, register_site
+
+	domain = domain.lower()
+	sites_path = frappe.local.sites_path
+	if not is_multitenant():
+		frappe.throw(_("Only a cell site has domains in a registry"), title=_("Not a Cell Site"))
+	if os.path.isdir(os.path.join(sites_path, domain)):
+		frappe.throw(_("{0} is the folder of a site").format(domain), title=_("Domain Taken"))
+	_domain_sites.pop(domain, None)
+	if site := find_domain_site(domain, sites_path):
+		frappe.throw(_("{0} is a domain of site {1}").format(domain, site), title=_("Domain Taken"))
+	with allow_shared_ddl():
+		register_site(frappe.local.site, frappe.conf.tenant)
+		add_domain(frappe.local.site, domain)
+	_domain_sites.pop(domain, None)
+
+
+def remove_site_domain(domain: str):
+	from frappe.database.postgres.site_registry import remove_domain
+
+	domain = domain.lower()
+	if not is_multitenant():
+		frappe.throw(_("Only a cell site has domains in a registry"), title=_("Not a Cell Site"))
+	with allow_shared_ddl():
+		remove_domain(frappe.local.site, domain)
+	_domain_sites.pop(domain, None)
+
+
 def validate_cell_site_config(config: dict):
 	"""A cell site cannot run in developer mode. It writes into the app folder and changes standard DocTypes,
 	which every site of the cell shares. Develop apps on a classic site and deploy them with migrate."""
@@ -144,6 +204,41 @@ class Cell:
 	@property
 	def exists(self) -> bool:
 		return os.path.exists(self.config_path)
+
+	@classmethod
+	def get_cells(cls, sites_path: str) -> list["Cell"]:
+		folder = os.path.join(sites_path, CELLS_FOLDER)
+		if not os.path.isdir(folder):
+			return []
+		return [
+			cls(file_name.removesuffix(".json"), sites_path)
+			for file_name in sorted(os.listdir(folder))
+			if file_name.endswith(".json")
+		]
+
+	def get_site_tenants(self) -> dict[str, str]:
+		"""The sites of this cell that have a folder, with their tenants."""
+		site_tenants = {}
+		for site in os.listdir(self.sites_path):
+			config_path = os.path.join(self.sites_path, site, "site_config.json")
+			if os.path.isfile(config_path):
+				config = frappe.get_file_json(config_path)
+				if config.get("cell") == self.name:
+					site_tenants[site] = config["tenant"]
+		return site_tenants
+
+	def get_domain_site(self, domain: str) -> str | None:
+		from frappe.database.postgres.site_registry import get_domain_site
+
+		config = self.get_config()
+		with psycopg.connect(
+			dbname=config["db_name"],
+			user=config["db_user"],
+			password=config["db_password"],
+			host=config.get("db_socket") or config.get("db_host"),
+			port=config.get("db_port"),
+		) as connection:
+			return get_domain_site(connection, domain)
 
 	def get_config(self) -> dict:
 		if not self.exists:
@@ -203,6 +298,7 @@ class Cell:
 	def upgrade_roles(self, root_login: str, root_password: str):
 		"""Upgrade the cell's policies without changing credentials of existing sites."""
 		from frappe.database.postgres.shared_ddl_guard import ALLOW_SETTING
+		from frappe.database.postgres.site_registry import ensure_site_registry, register_site
 		from frappe.database.postgres.site_roles import setup_cell_roles
 		from frappe.database.postgres.tenancy import ensure_tenant_tables
 
@@ -216,6 +312,10 @@ class Cell:
 			frappe.local.db = self.get_owner_connection()
 			frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
 			setup_cell_roles(config["db_user"])
+			ensure_site_registry()
+			for site, tenant in self.get_site_tenants().items():
+				register_site(site, tenant)
+			frappe.db.sql(f'DROP TABLE IF EXISTS "{OLD_REGISTRY_TABLE}"')
 			ensure_tenant_tables()
 			frappe.db.commit()
 		finally:
@@ -223,6 +323,7 @@ class Cell:
 
 	def create_database(self):
 		from frappe.database.postgres.setup_db import import_db_from_sql, setup_database
+		from frappe.database.postgres.site_registry import ensure_site_registry
 		from frappe.database.postgres.site_roles import setup_cell_roles
 		from frappe.database.postgres.tenancy import ensure_tenant_tables
 
@@ -236,11 +337,8 @@ class Cell:
 		frappe.db.create_user_settings_table()
 		# trigram indexes need it, and creating it later would change the shared schema at runtime
 		frappe.db.sql("CREATE EXTENSION IF NOT EXISTS pg_trgm")
-		frappe.db.sql(
-			f'CREATE TABLE IF NOT EXISTS "{REGISTRY_TABLE}" '
-			"(name varchar(140) PRIMARY KEY, creation timestamp(6) DEFAULT now())"
-		)
 		setup_cell_roles(frappe.conf.db_user)
+		ensure_site_registry()
 		ensure_tenant_tables()
 		frappe.db.commit()
 		self.secure_database()
@@ -291,8 +389,3 @@ class Cell:
 			frappe.destroy()
 		self.save_config(config | {"shared_meta": 1})
 		return moved
-
-
-def register_site(site: str):
-	"""Record the current site in its cell. The row is the site's own, so only the site can see it."""
-	frappe.db.sql(f'INSERT INTO "{REGISTRY_TABLE}" (name) VALUES (%s)', (site,))

@@ -7,9 +7,17 @@ import psycopg
 from psycopg import sql
 
 import frappe
-from frappe.cell import Cell, allow_shared_ddl, set_site_suspended
+from frappe.cell import (
+	Cell,
+	add_site_domain,
+	allow_shared_ddl,
+	get_site_for_host,
+	remove_site_domain,
+	set_site_suspended,
+)
 from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.database import get_db
+from frappe.database.postgres.site_registry import DOMAINS_TABLE, SITES_TABLE, register_site
 from frappe.database.postgres.site_roles import (
 	create_site_role,
 	drop_site_role,
@@ -283,6 +291,7 @@ class TestSiteRoles(IntegrationTestCase):
 		tenant = frappe.generate_hash(length=16)
 		with patch.dict(frappe.conf, {"tenant": tenant}), allow_shared_ddl():
 			role, _password = create_site_role(get_cell_owner(), tenant, get_site_schema(tenant))
+			register_site(f"dropped-{tenant}.localhost", tenant)
 			frappe.get_doc(doctype="ToDo", description="dropped site").db_insert()
 			frappe.db.sql(f'CREATE TABLE "{get_site_schema(tenant)}"."tabDropped" (name varchar(140))')
 		with connect_to_cell(tenant) as owner:
@@ -300,6 +309,9 @@ class TestSiteRoles(IntegrationTestCase):
 			self.assertFalse(
 				owner.execute("SELECT 1 FROM frappe_cell.site_roles WHERE tenant = %s", (tenant,)).fetchone()
 			)
+			self.assertFalse(
+				owner.execute(f"SELECT 1 FROM {SITES_TABLE} WHERE tenant = %s", (tenant,)).fetchone()
+			)
 
 	def count_rows_of_tenant(self, owner: psycopg.Connection, tenant: str) -> int:
 		tables = owner.execute(
@@ -313,6 +325,28 @@ class TestSiteRoles(IntegrationTestCase):
 			).fetchone()[0]
 			for (table,) in tables
 		)
+
+	def test_site_cannot_read_the_registry(self):
+		for table in (SITES_TABLE, DOMAINS_TABLE):
+			with self.subTest(table=table), self.assertRaises(psycopg.errors.InsufficientPrivilege):
+				frappe.db.sql(f"SELECT * FROM {table}")
+			frappe.db.rollback()
+
+	def test_a_domain_routes_to_its_site(self):
+		site, sites_path = frappe.local.site, frappe.local.sites_path
+		domain = f"test-{frappe.generate_hash(length=8)}.example.com"
+		self.assertEqual(get_site_for_host(f"{site}:8000", sites_path), site)
+		self.assertEqual(get_site_for_host(domain, sites_path), domain)
+
+		add_site_domain(domain)
+		self.assertEqual(get_site_for_host(f"{domain.upper()}:8000", sites_path), site)
+		with self.assertRaisesRegex(frappe.ValidationError, "is a domain of site"):
+			add_site_domain(domain)
+		with self.assertRaisesRegex(frappe.ValidationError, "is the folder of a site"):
+			add_site_domain(get_other_site_of_cell()[0])
+
+		remove_site_domain(domain)
+		self.assertEqual(get_site_for_host(domain, sites_path), domain)
 
 	def test_drop_site_role_refuses_the_cell_owner(self):
 		with (

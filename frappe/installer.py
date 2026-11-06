@@ -193,7 +193,8 @@ def install_db(
 
 def install_cell_site(cell: str, admin_password=None):
 	"""Add the current site to a cell. The cell already has the database and the core tables."""
-	from frappe.cell import Cell, register_site
+	from frappe.cell import Cell
+	from frappe.database.postgres.site_registry import register_site
 	from frappe.database.postgres.site_roles import create_site_role
 	from frappe.database.postgres.tenancy import get_site_schema
 
@@ -205,7 +206,7 @@ def install_cell_site(cell: str, admin_password=None):
 	frappe.connect()
 	with allow_shared_ddl():
 		role, password = create_site_role(owner, frappe.conf.tenant, get_site_schema())
-		register_site(site)
+		register_site(site, frappe.conf.tenant)
 		frappe.db.commit()
 	update_site_config("db_user", role)
 	update_site_config("db_password", password)
@@ -217,12 +218,15 @@ def install_cell_site(cell: str, admin_password=None):
 
 def drop_cell_site():
 	"""Delete the current site's rows, site schema and login role from its cell."""
+	from frappe.database.postgres.site_registry import ensure_site_registry, unregister_site
 	from frappe.database.postgres.site_roles import drop_site_role, uses_site_role
 	from frappe.database.postgres.tenancy import delete_tenant
 
 	role = frappe.conf.db_user if uses_site_role() else None
 	with owner_connection():
 		delete_tenant(frappe.conf.tenant)
+		ensure_site_registry()
+		unregister_site(frappe.conf.tenant)
 		if role:
 			drop_site_role(role)
 

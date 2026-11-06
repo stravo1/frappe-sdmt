@@ -23,11 +23,11 @@ import frappe.storage.serve
 import frappe.utils.response
 from frappe import _
 from frappe.auth import SAFE_HTTP_METHODS, UNSAFE_HTTP_METHODS, HTTPRequest, check_request_ip, validate_auth
-from frappe.cell import is_multitenant
+from frappe.cell import get_site_for_host, is_multitenant
 from frappe.integrations.oauth2 import get_resource_url, handle_wellknown, is_oauth_metadata_enabled
 from frappe.middlewares import StaticDataMiddleware
 from frappe.permissions import handle_does_not_exist_error
-from frappe.utils import CallbackManager, cint, get_request_host, get_site_name
+from frappe.utils import CallbackManager, cint, get_request_host
 from frappe.utils.data import escape_html
 from frappe.utils.error import log_error, log_error_snapshot
 from frappe.website.page_renderers.error_page import ErrorPage
@@ -211,7 +211,11 @@ def is_streaming_request(request: Request) -> bool:
 
 
 def init_request(request):
-	site = _site or request.headers.get("X-Frappe-Site-Name") or get_site_name(get_request_host(request))
+	site = (
+		_site
+		or request.headers.get("X-Frappe-Site-Name")
+		or get_site_for_host(get_request_host(request), _sites_path)
+	)
 	try:
 		frappe.init(site, sites_path=_sites_path, force=True, is_request=True)
 	finally:

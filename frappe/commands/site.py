@@ -228,6 +228,40 @@ def resume_site(context: CliCtxObj):
 	set_sites_suspended(context, False)
 
 
+@click.command("add-domain")
+@click.argument("domain")
+@pass_context
+def add_domain(context: CliCtxObj, domain):
+	"Route requests for a domain to a cell site, through the registry of its cell"
+	from frappe.cell import add_site_domain
+
+	site = get_site(context)
+	try:
+		frappe.init(site)
+		frappe.connect()
+		add_site_domain(domain)
+		print(f"Added {domain} to {site}")
+	finally:
+		frappe.destroy()
+
+
+@click.command("remove-domain")
+@click.argument("domain")
+@pass_context
+def remove_domain(context: CliCtxObj, domain):
+	"Stop routing a domain to a cell site"
+	from frappe.cell import remove_site_domain
+
+	site = get_site(context)
+	try:
+		frappe.init(site)
+		frappe.connect()
+		remove_site_domain(domain)
+		print(f"Removed {domain} from {site}")
+	finally:
+		frappe.destroy()
+
+
 def set_sites_suspended(context: CliCtxObj, suspended: bool):
 	from frappe.cell import set_site_suspended
 
@@ -1884,6 +1918,8 @@ commands = [
 	upgrade_cell_roles,
 	suspend_site,
 	resume_site,
+	add_domain,
+	remove_domain,
 	add_system_manager,
 	add_user_for_sites,
 	add_db_index,
