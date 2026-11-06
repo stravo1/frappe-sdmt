@@ -1,15 +1,23 @@
 import re
 
+from psycopg import sql
+
 import frappe
 from frappe.database.postgres.custom_values import CUSTOM_COLUMN
+from frappe.database.postgres.site_roles import TENANT_FUNCTION, get_cell_owner, get_group_role
 
 TENANT_COLUMN = "tenant"
 TENANT_SETTING = "frappe.tenant"
 POLICY_NAME = "tenant_isolation"
 # current_setting raises when the setting is missing, so a query without a site fails closed
-TENANT_EXPRESSION = f"current_setting('{TENANT_SETTING}')"
+OWNER_TENANT_EXPRESSION = f"current_setting('{TENANT_SETTING}'::text)"
+TENANT_EXPRESSION = (
+	f"COALESCE({TENANT_FUNCTION}(CURRENT_USER), ({OWNER_TENANT_EXPRESSION})::character varying)"
+)
 # as a subquery the setting is read once for each query, not once for each row a scan filters
-POLICY_CONDITION = f"{TENANT_COLUMN} = (SELECT {TENANT_EXPRESSION})"
+POLICY_CONDITION = f"{TENANT_COLUMN} = (SELECT {OWNER_TENANT_EXPRESSION})"
+SITE_POLICY_NAME = "site_rows"
+SITE_POLICY_CONDITION = f"{TENANT_COLUMN} = (SELECT {TENANT_FUNCTION}(current_user))"
 INDEX_COLUMNS_PATTERN = re.compile(r"(USING \w+ \()")
 SITE_SCHEMA_PREFIX = "t_"
 
@@ -98,13 +106,26 @@ class TenantTable:
 	def enable_row_level_security(self):
 		if not self.has_forced_row_level_security:
 			frappe.db.sql(f"ALTER TABLE {self.quoted_name} ENABLE ROW LEVEL SECURITY")
-			# FORCE applies the policy to the table owner too, which is the role sites connect as
 			frappe.db.sql(f"ALTER TABLE {self.quoted_name} FORCE ROW LEVEL SECURITY")
-		if not self.has_policy:
-			frappe.db.sql(
-				f'CREATE POLICY "{POLICY_NAME}" ON {self.quoted_name} '
-				f"USING ({POLICY_CONDITION}) WITH CHECK ({POLICY_CONDITION})"
+		owner = get_cell_owner() if frappe.conf.get("cell") else frappe.db.user
+		if not self.has_policy(POLICY_NAME, owner):
+			frappe.db.sql(f'DROP POLICY IF EXISTS "{POLICY_NAME}" ON {self.quoted_name}')
+			self.create_policy(POLICY_NAME, owner, POLICY_CONDITION)
+		if not self.has_policy(SITE_POLICY_NAME, get_group_role(owner)):
+			self.create_policy(SITE_POLICY_NAME, get_group_role(owner), SITE_POLICY_CONDITION)
+
+	def create_policy(self, name, role, condition):
+		frappe.db.sql(
+			sql.SQL("CREATE POLICY {} ON {} TO {} USING ({}) WITH CHECK ({})")
+			.format(
+				sql.Identifier(name),
+				sql.Identifier(self.table_name),
+				sql.Identifier(role),
+				sql.SQL(condition),
+				sql.SQL(condition),
 			)
+			.as_string()
+		)
 
 	@property
 	def has_tenant_column(self) -> bool:
@@ -112,8 +133,9 @@ class TenantTable:
 		return bool(
 			frappe.db.sql(
 				"""SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-				WHERE a.attrelid = to_regclass(%s) AND a.attname = %s AND a.attnotnull""",
-				(self.quoted_name, TENANT_COLUMN),
+				WHERE a.attrelid = to_regclass(%s) AND a.attname = %s AND a.attnotnull
+				AND pg_get_expr(d.adbin, d.adrelid) = %s""",
+				(self.quoted_name, TENANT_COLUMN, TENANT_EXPRESSION),
 			)
 		)
 
@@ -126,12 +148,12 @@ class TenantTable:
 			)
 		)
 
-	@property
-	def has_policy(self) -> bool:
+	def has_policy(self, name: str, role: str) -> bool:
 		return bool(
 			frappe.db.sql(
-				"SELECT 1 FROM pg_policy WHERE polrelid = to_regclass(%s) AND polname = %s",
-				(self.quoted_name, POLICY_NAME),
+				"""SELECT 1 FROM pg_policy WHERE polrelid = to_regclass(%s) AND polname = %s
+				AND polroles = ARRAY[(SELECT oid FROM pg_roles WHERE rolname = %s)]""",
+				(self.quoted_name, name, role),
 			)
 		)
 

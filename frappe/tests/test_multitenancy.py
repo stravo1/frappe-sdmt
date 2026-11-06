@@ -9,7 +9,7 @@ import psycopg
 from psycopg import sql
 
 import frappe
-from frappe.cell import allow_shared_ddl, is_multitenant
+from frappe.cell import Cell, allow_shared_ddl, is_multitenant
 from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.core.doctype.log_settings.log_settings import clear_log_table
 from frappe.custom.doctype.custom_field.custom_field import create_custom_field
@@ -17,6 +17,7 @@ from frappe.custom.doctype.property_setter.property_setter import make_property_
 from frappe.database.postgres.custom_values import get_custom_value_fields
 from frappe.database.postgres.database import modify_query
 from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
+from frappe.database.postgres.site_roles import uses_site_role
 from frappe.database.postgres.tenancy import TENANT_SETTING, get_site_schema
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, now_datetime
@@ -38,7 +39,7 @@ def get_other_site_of_cell() -> tuple[str, str] | None:
 
 
 def connect_to_cell(tenant: str | None) -> psycopg.Connection:
-	conf = frappe.conf
+	conf = frappe._dict(Cell(frappe.conf.cell).get_config())
 	connection = psycopg.connect(
 		dbname=conf.db_name,
 		user=conf.db_user,
@@ -135,16 +136,17 @@ class TestCellIsolation(IntegrationTestCase):
 				run()
 			frappe.db.rollback()
 
-		self.assertEqual(
-			frappe.db.sql(f"select current_setting('{TENANT_SETTING}')")[0][0], frappe.conf.tenant
-		)
+		expected = None if uses_site_role() else frappe.conf.tenant
+		self.assertEqual(frappe.db.sql("SELECT current_setting(%s, true)", (TENANT_SETTING,))[0][0], expected)
 
 	def test_shared_tables_change_only_in_install_and_migrate(self):
 		change = 'COMMENT ON TABLE "tabToDo" IS NULL'
 		self.set_guard_mode("refuse")
 		self.addCleanup(self.set_guard_mode, get_guard_mode(frappe.conf))
 
-		with self.assertRaisesRegex(psycopg.errors.RaiseException, "only in install-app and migrate"):
+		error = psycopg.errors.InsufficientPrivilege if uses_site_role() else psycopg.errors.RaiseException
+		message = "must be owner of table" if uses_site_role() else "only in install-app and migrate"
+		with self.assertRaisesRegex(error, message):
 			frappe.db.sql(change)
 		frappe.db.rollback()
 

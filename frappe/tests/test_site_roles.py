@@ -1,0 +1,256 @@
+import json
+import os
+from unittest import skipUnless
+
+import psycopg
+from psycopg import sql
+
+import frappe
+from frappe.cell import Cell, allow_shared_ddl
+from frappe.core.doctype.doctype.test_doctype import new_doctype
+from frappe.database.postgres.site_roles import get_cell_owner, uses_site_role
+from frappe.database.postgres.tenancy import get_site_schema
+from frappe.desk.doctype.system_console.system_console import execute_code
+from frappe.tests import IntegrationTestCase
+from frappe.tests.test_multitenancy import get_other_site_of_cell
+
+
+@skipUnless(uses_site_role(), "needs a cell site that logs in as its own role")
+class TestSiteRoles(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		other = get_other_site_of_cell()
+		if not other:
+			raise cls.failureException("the cell needs a second site")
+		other_site, cls.other_tenant = other
+		with open(os.path.join(frappe.local.sites_path, other_site, "site_config.json")) as config_file:
+			config = Cell(frappe.conf.cell).get_config() | json.load(config_file)
+		cls.other_role = config["db_user"]
+		if cls.other_role in (frappe.conf.db_user, get_cell_owner()):
+			raise cls.failureException("the other site must log in as its own role")
+		cls.other = psycopg.connect(
+			dbname=config["db_name"],
+			user=cls.other_role,
+			password=config["db_password"],
+			host=config.get("db_host"),
+			port=config.get("db_port"),
+			autocommit=True,
+		)
+		cls.other.execute(sql.SQL("SET frappe.tenant TO {}").format(sql.Literal(cls.other_tenant)))
+		cls.addClassCleanup(cls.other.close)
+		cls.enterClassContext(cls.enable_safe_exec())
+
+	def setUp(self):
+		super().setUp()
+		name = frappe.generate_hash(length=10)
+		self.own_name, self.other_name = f"own-{name}", f"other-{name}"
+		self.other.execute(
+			'INSERT INTO "tabToDo" (name, description) VALUES (%s, %s)',
+			(self.other_name, "other site secret"),
+		)
+		self.addCleanup(self.other.execute, 'DELETE FROM "tabToDo" WHERE name = %s', (self.other_name,))
+		frappe.get_doc(doctype="ToDo", name=self.own_name, description="allowed").db_insert()
+		user = frappe.get_doc("User", "test@example.com")
+		user.add_roles("System Manager", "Script Manager")
+		frappe.db.commit()
+		self.addCleanup(self.remove_own_row)
+		self.enterContext(self.set_user(user.name))
+
+	def remove_own_row(self):
+		frappe.db.rollback()
+		frappe.db.delete("ToDo", {"name": self.own_name})
+		frappe.db.commit()
+
+	@property
+	def paths(self):
+		return (
+			"sql",
+			"report",
+			"console",
+			"qb",
+			"get_list",
+			"get_all",
+			"get_value",
+			"exists",
+			"count",
+			"set_value",
+			"get_query",
+		)
+
+	def run_expression(self, path, expression):
+		if path == "report":
+			report = frappe.get_doc(doctype="Report", query=f"SELECT {expression} AS result", columns=[])
+			return report.execute_query_report({})[1][0][0]
+		if path == "console":
+			result = execute_code(
+				{"doctype": "System Console", "type": "SQL", "console": f"SELECT {expression} AS result"}
+			)
+			if "Traceback" in result["output"]:
+				return result["output"]
+			return json.loads(result["output"])[0]["result"]
+		doc = frappe.new_doc("ToDo")
+		term = f"frappe.qb.terms.LiteralValue({expression!r})"
+		calls = {
+			"sql": f"frappe.db.sql({('SELECT ' + expression)!r})[0][0]",
+			"qb": f"frappe.qb.from_(frappe.qb.DocType('ToDo')).select(term).where(table.name == {self.own_name!r}).run()[0][0]",
+			"get_list": f"frappe.get_list('ToDo', fields=[term], filters={{'name': {self.own_name!r}}}, as_list=True)[0][0]",
+			"get_all": f"frappe.get_all('ToDo', fields=[term], filters={{'name': {self.own_name!r}}}, as_list=True)[0][0]",
+			"get_value": f"frappe.db.get_value('ToDo', {self.own_name!r}, term)",
+			"exists": "frappe.db.exists('ToDo', filters)",
+			"count": "frappe.db.count('ToDo', filters)",
+			"get_query": f"frappe.qb.get_query('ToDo', fields=[term], filters={{'name': {self.own_name!r}}}).run()[0][0]",
+		}
+		script = f"table = frappe.qb.DocType('ToDo')\nterm = {term}\n"
+		script += f"filters = {{'name': {self.own_name!r}, 'description': term}}\n"
+		if path == "set_value":
+			script += f"frappe.db.set_value('ToDo', {self.own_name!r}, 'description', term)\n"
+			script += f"doc.result = frappe.db.get_value('ToDo', {self.own_name!r}, 'description')"
+		else:
+			script += f"doc.result = {calls[path]}"
+		frappe.get_doc(doctype="Server Script", script_type="DocType Event", script=script).execute_doc(doc)
+		if path == "exists":
+			return "allowed" if doc.result == self.own_name else doc.result
+		if path == "count":
+			return "allowed" if doc.result == 1 else doc.result
+		return doc.result
+
+	def test_each_path_executes_a_query(self):
+		for path in self.paths:
+			with self.subTest(path=path):
+				self.assertEqual(self.run_expression(path, "'allowed'"), "allowed")
+				frappe.db.rollback()
+				self.assertNotEqual(self.run_expression(path, "'blocked'"), "allowed")
+			frappe.db.rollback()
+
+	def test_other_sites_rows_are_hidden_on_every_path(self):
+		expression = f"COALESCE((SELECT description FROM public.\"tabToDo\" WHERE name = '{self.other_name}'), 'allowed')"
+		for path in self.paths:
+			with self.subTest(path=path):
+				self.assertEqual(self.run_expression(path, expression), "allowed")
+			frappe.db.rollback()
+
+	def test_other_sites_query_text_is_hidden_on_every_path(self):
+		pid = self.other.info.backend_pid
+		self.other.execute("SELECT 'other site query secret'")
+		for path in self.paths:
+			with self.subTest(path=path):
+				expression = f"(SELECT CASE WHEN query = '<insufficient privilege>' THEN 'allowed' ELSE query END FROM pg_stat_activity WHERE pid = {pid})"
+				self.assertEqual(self.run_expression(path, expression), "allowed")
+			frappe.db.rollback()
+
+	def assert_denied(self, path, expression):
+		if path == "console":
+			self.assertRegex(
+				self.run_expression(path, expression), "InsufficientPrivilege|ReadOnlySqlTransaction"
+			)
+		else:
+			with self.assertRaises(
+				(psycopg.errors.InsufficientPrivilege, psycopg.errors.ReadOnlySqlTransaction)
+			):
+				self.run_expression(path, expression)
+		frappe.db.rollback()
+
+	def test_other_sites_sessions_cannot_be_stopped_on_every_path(self):
+		for path in self.paths:
+			with self.subTest(path=path):
+				self.assert_denied(path, f"pg_terminate_backend({self.other.info.backend_pid})::text")
+				self.assertEqual(self.other.execute("SELECT 1").fetchone(), (1,))
+
+	def test_shared_sequences_cannot_be_changed_on_every_path(self):
+		sequence = frappe.db.sql("SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' LIMIT 1")[
+			0
+		][0]
+		with self.owner_connection() as owner:
+			before = owner.execute(
+				sql.SQL("SELECT last_value, is_called FROM public.{}").format(sql.Identifier(sequence))
+			).fetchone()
+		for path in self.paths:
+			with self.subTest(path=path):
+				self.assert_denied(path, f"setval('public.{sequence}', 987654321)::text")
+				with self.owner_connection() as owner:
+					after = owner.execute(
+						sql.SQL("SELECT last_value, is_called FROM public.{}").format(
+							sql.Identifier(sequence)
+						)
+					).fetchone()
+				self.assertEqual(after, before)
+
+	def owner_connection(self):
+		config = Cell(frappe.conf.cell).get_config()
+		return psycopg.connect(
+			dbname=config["db_name"],
+			user=config["db_user"],
+			password=config["db_password"],
+			host=config.get("db_host"),
+			port=config.get("db_port"),
+			autocommit=True,
+		)
+
+	def test_cannot_switch_roles_or_change_the_mapping(self):
+		owner = get_cell_owner()
+		for role in (owner, f"{owner}_sites", self.other_role):
+			with self.subTest(role=role), self.assertRaises(psycopg.errors.InsufficientPrivilege):
+				frappe.db.sql(sql.SQL("SET ROLE {}").format(sql.Identifier(role)).as_string())
+			frappe.db.rollback()
+		with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+			frappe.db.sql(
+				"UPDATE frappe_cell.site_roles SET tenant = %s WHERE role_name = current_user",
+				(self.other_tenant,),
+			)
+		frappe.db.rollback()
+
+	def test_changing_the_setting_does_not_change_the_site(self):
+		frappe.db.sql(sql.SQL("SET frappe.tenant TO {}").format(sql.Literal(self.other_tenant)).as_string())
+		self.assertFalse(frappe.db.sql('SELECT name FROM "tabToDo" WHERE name = %s', (self.other_name,)))
+		self.assertEqual(
+			frappe.db.sql('SELECT name FROM "tabToDo" WHERE name = %s', (self.own_name,))[0][0], self.own_name
+		)
+		frappe.db.rollback()
+
+	def test_owner_connection_commits_and_restores_the_site_connection(self):
+		original = frappe.local.db
+		with allow_shared_ddl():
+			owner = frappe.local.db
+			self.assertIsNot(owner, original)
+			self.assertEqual(frappe.db.sql("SELECT current_user")[0][0], get_cell_owner())
+			with allow_shared_ddl():
+				self.assertIs(frappe.local.db, owner)
+			frappe.db.set_value("ToDo", self.own_name, "description", "owner committed")
+		self.assertIs(frappe.local.db, original)
+		self.assertEqual(frappe.db.get_value("ToDo", self.own_name, "description"), "owner committed")
+
+	def test_owner_connection_rolls_back_and_restores_after_an_error(self):
+		original = frappe.local.db
+		with self.assertRaisesRegex(RuntimeError, "owner failure"):
+			with allow_shared_ddl():
+				frappe.db.set_value("ToDo", self.own_name, "description", "rolled back")
+				raise RuntimeError("owner failure")
+		self.assertIs(frappe.local.db, original)
+		self.assertFalse(frappe.flags.in_shared_ddl)
+		self.assertEqual(frappe.db.get_value("ToDo", self.own_name, "description"), "allowed")
+
+	def test_owner_can_change_a_site_owned_table_during_migration(self):
+		doctype = new_doctype().insert()
+		table = sql.SQL("{}.{}").format(
+			sql.Identifier(get_site_schema()), sql.Identifier(f"tab{doctype.name}")
+		)
+		self.addCleanup(frappe.db.sql_ddl, sql.SQL("DROP TABLE IF EXISTS {}").format(table).as_string())
+		self.addCleanup(frappe.delete_doc, "DocType", doctype.name, force=True)
+		with allow_shared_ddl():
+			frappe.db.sql(sql.SQL("COMMENT ON TABLE {} IS NULL").format(table).as_string())
+
+	def test_site_role_has_only_the_group_membership(self):
+		self.assertEqual(frappe.db.sql("SELECT current_user")[0][0], frappe.conf.db_user)
+		self.assertEqual(
+			frappe.db.sql(
+				"SELECT rolcanlogin, rolinherit, rolcreaterole, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
+			)[0],
+			(True, False, False, False, False),
+		)
+		self.assertEqual(
+			frappe.db.sql("""SELECT role.rolname, membership.inherit_option, membership.set_option
+				FROM pg_auth_members membership JOIN pg_roles role ON role.oid = membership.roleid
+				JOIN pg_roles member ON member.oid = membership.member WHERE member.rolname = current_user"""),
+			((f"{get_cell_owner()}_sites", True, False),),
+		)

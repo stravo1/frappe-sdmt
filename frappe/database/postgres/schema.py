@@ -166,7 +166,8 @@ class PostgresTable(DBTable):
 
 	def get_table_for_create(self) -> str:
 		if self.site_schema:
-			frappe.db.sql(f'CREATE SCHEMA IF NOT EXISTS "{self.site_schema}"')
+			if not frappe.db.sql("SELECT 1 FROM pg_namespace WHERE nspname = %s", (self.site_schema,)):
+				frappe.db.sql(f'CREATE SCHEMA "{self.site_schema}"')
 			return f'"{self.site_schema}".`{self.table_name}`'
 		if is_multitenant():
 			self.check_no_site_has_the_table()

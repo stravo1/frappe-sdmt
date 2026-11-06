@@ -185,6 +185,21 @@ def new_cell(
 	click.secho(f"Cell {cell} created. Add sites with: bench new-site <site> --cell {cell}", fg="green")
 
 
+@click.command("upgrade-cell-roles")
+@click.argument("cell")
+@click.option("--db-root-username", required=True, help="Postgres superuser")
+@click.option("--db-root-password", default="", help="Password of the Postgres superuser")
+def upgrade_cell_roles(cell, db_root_username, db_root_password):
+	"Upgrade an existing cell to support site login roles"
+	from frappe.cell import Cell
+
+	Cell(cell, sites_path=".").upgrade_roles(db_root_username, db_root_password)
+	click.secho(
+		frappe._("Cell {0} supports site roles. Existing sites keep their credentials.").format(cell),
+		fg="green",
+	)
+
+
 @click.command("restore")
 @click.argument(
 	"sql-file-path",
@@ -1820,6 +1835,7 @@ def sync_desktop_icons(context: CliCtxObj):
 
 commands = [
 	new_cell,
+	upgrade_cell_roles,
 	add_system_manager,
 	add_user_for_sites,
 	add_db_index,

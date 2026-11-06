@@ -2,6 +2,8 @@ import json
 import os
 from contextlib import contextmanager
 
+from psycopg import sql
+
 import frappe
 
 CELLS_FOLDER = "cells"
@@ -17,21 +19,37 @@ def is_multitenant() -> bool:
 
 @contextmanager
 def allow_shared_ddl():
-	"""Let install-app and migrate change the shared tables of a cell. Elsewhere the guard warns or refuses."""
+	"""For site logins, commit the current transaction before owner work and restore its connection."""
 	from frappe.database.postgres.shared_ddl_guard import ALLOW_SETTING
+	from frappe.database.postgres.site_roles import setup_cell_roles, uses_site_role
+	from frappe.database.postgres.tenancy import ensure_tenant_tables
 
-	# nested calls, such as install_app for a required app, keep the outer setting
 	if not is_multitenant() or frappe.flags.in_shared_ddl:
 		yield
 		return
-	frappe.flags.in_shared_ddl = True
-	frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
+	original = frappe.local.db
+	owner = None
 	try:
+		if uses_site_role():
+			original.commit()
+			owner = Cell(frappe.conf.cell).get_owner_connection()
+			frappe.local.db = owner
+		frappe.flags.in_shared_ddl = True
+		frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
+		setup_cell_roles(frappe.db.user)
+		ensure_tenant_tables()
 		yield
+		frappe.db.sql(f"RESET {ALLOW_SETTING}")
+		if owner:
+			owner.commit()
+	except Exception:
+		frappe.db.rollback()
+		raise
 	finally:
 		frappe.flags.in_shared_ddl = False
-	# not after an error: the transaction is aborted, and the command ends the session
-	frappe.db.sql(f"RESET {ALLOW_SETTING}")
+		frappe.local.db = original
+		if owner:
+			owner.close()
 
 
 def validate_cell_site_config(config: dict):
@@ -94,11 +112,54 @@ class Cell:
 		with open(self.config_path, "w") as config_file:
 			json.dump(config, config_file, indent=1)
 
+	def enable_role_creation(self):
+		from frappe.database.postgres.setup_db import get_root_connection
+
+		get_root_connection().sql(
+			sql.SQL("ALTER ROLE {} CREATEROLE").format(sql.Identifier(frappe.conf.db_user)).as_string()
+		)
+
+	def get_owner_connection(self):
+		from frappe.database import get_db
+
+		config = self.get_config()
+		return get_db(
+			socket=config.get("db_socket"),
+			host=config.get("db_host"),
+			port=config.get("db_port"),
+			user=config["db_user"],
+			password=config["db_password"],
+			cur_db_name=config["db_name"],
+		)
+
+	def upgrade_roles(self, root_login: str, root_password: str):
+		"""Upgrade the cell's policies without changing credentials of existing sites."""
+		from frappe.database.postgres.shared_ddl_guard import ALLOW_SETTING
+		from frappe.database.postgres.site_roles import setup_cell_roles
+		from frappe.database.postgres.tenancy import ensure_tenant_tables
+
+		config = self.get_config()
+		frappe.init("", sites_path=self.sites_path)
+		frappe.conf.update(config)
+		frappe.local.system_settings = frappe._dict(time_zone="UTC")
+		frappe.flags.root_login, frappe.flags.root_password = root_login, root_password
+		try:
+			self.enable_role_creation()
+			frappe.local.db = self.get_owner_connection()
+			frappe.db.sql(f"SET {ALLOW_SETTING} TO 'allowed'")
+			setup_cell_roles(config["db_user"])
+			ensure_tenant_tables()
+			frappe.db.commit()
+		finally:
+			frappe.destroy()
+
 	def create_database(self):
 		from frappe.database.postgres.setup_db import import_db_from_sql, setup_database
+		from frappe.database.postgres.site_roles import setup_cell_roles
 		from frappe.database.postgres.tenancy import ensure_tenant_tables
 
 		setup_database()
+		self.enable_role_creation()
 		frappe.connect(set_admin_as_user=False)
 		import_db_from_sql()
 		frappe.connect(set_admin_as_user=False)
@@ -111,6 +172,7 @@ class Cell:
 			f'CREATE TABLE IF NOT EXISTS "{REGISTRY_TABLE}" '
 			"(name varchar(140) PRIMARY KEY, creation timestamp(6) DEFAULT now())"
 		)
+		setup_cell_roles(frappe.conf.db_user)
 		ensure_tenant_tables()
 		frappe.db.commit()
 		self.secure_database()

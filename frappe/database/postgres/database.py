@@ -448,14 +448,13 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			).format(sql.SQL(", ").join(sql.Identifier(schema) for schema in self.schemas))
 		)
 		if tenant := frappe.conf.get("tenant"):
-			# row-level security policies of a cell read this for the whole session. A cell revokes
-			# set_config, and frappe.db.sql runs one statement only, so site SQL cannot change it.
+			from frappe.database.postgres.site_roles import get_cell_owner
+
+			if self.user == get_cell_owner():
+				conn.execute(sql.SQL("SET {} TO {}").format(sql.SQL(TENANT_SETTING), sql.Literal(tenant)))
 			conn.execute(
-				sql.SQL("SET {} TO {}; SET {} TO {}").format(
-					sql.SQL(TENANT_SETTING),
-					sql.Literal(tenant),
-					sql.SQL(GUARD_SETTING),
-					sql.Literal(get_guard_mode(frappe.conf)),
+				sql.SQL("SET {} TO {}").format(
+					sql.SQL(GUARD_SETTING), sql.Literal(get_guard_mode(frappe.conf))
 				)
 			)
 		# on its own: sent together, the settings would join the transaction and its rollback
@@ -750,14 +749,12 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 				published int not null default 0,
 				unique (doctype, name))"""
 			)
-		# GIN index over the full-text vector so search()/web_search() do an index scan instead of
-		# recomputing to_tsvector for every row. Runs unconditionally (CREATE INDEX IF NOT EXISTS is
-		# idempotent) so an existing deployment that already has the table still gets it on upgrade.
 		# Expression must match the query's to_tsvector('english', content).
-		self.sql_ddl(
-			"""CREATE INDEX IF NOT EXISTS "__global_search_fts"
-			ON "__global_search" USING gin (to_tsvector('english', content))"""
-		)
+		if not self.has_index("__global_search", "__global_search_fts"):
+			self.sql_ddl(
+				"""CREATE INDEX IF NOT EXISTS "__global_search_fts"
+				ON "__global_search" USING gin (to_tsvector('english', content))"""
+			)
 
 	def create_user_settings_table(self):
 		self.sql_ddl(

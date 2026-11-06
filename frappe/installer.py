@@ -194,15 +194,25 @@ def install_db(
 def install_cell_site(cell: str, admin_password=None):
 	"""Add the current site to a cell. The cell already has the database and the core tables."""
 	from frappe.cell import Cell, register_site
+	from frappe.database.postgres.site_roles import create_site_role
+	from frappe.database.postgres.tenancy import get_site_schema
 
-	Cell(cell).get_config()
+	owner = Cell(cell).get_config()["db_user"]
 	make_site_config(site_config={"cell": cell, "tenant": frappe.generate_hash(length=16)})
 	site, sites_path = frappe.local.site, frappe.local.sites_path
 	frappe.destroy()
 	frappe.init(site, sites_path=sites_path)
 	frappe.connect()
+	with allow_shared_ddl():
+		role, password = create_site_role(owner, frappe.conf.tenant, get_site_schema())
+		register_site(site)
+		frappe.db.commit()
+	update_site_config("db_user", role)
+	update_site_config("db_password", password)
+	frappe.destroy()
+	frappe.init(site, sites_path=sites_path)
+	frappe.connect()
 	frappe.conf.admin_password = admin_password or frappe.conf.admin_password
-	register_site(site)
 
 
 def find_org(org_repo: str) -> tuple[str, str]:
