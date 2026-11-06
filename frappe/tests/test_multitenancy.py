@@ -134,9 +134,8 @@ class TestCellIsolation(IntegrationTestCase):
 
 	def test_shared_tables_change_only_in_install_and_migrate(self):
 		change = 'COMMENT ON TABLE "tabToDo" IS NULL'
-		frappe.db.sql(f"SET {GUARD_SETTING} TO 'refuse'")
-		frappe.db.commit()
-		self.addCleanup(frappe.db.sql, f"SET {GUARD_SETTING} TO '{get_guard_mode(frappe.conf)}'")
+		self.set_guard_mode("refuse")
+		self.addCleanup(self.set_guard_mode, get_guard_mode(frappe.conf))
 
 		with self.assertRaisesRegex(psycopg.errors.RaiseException, "only in install-app and migrate"):
 			frappe.db.sql(change)
@@ -145,6 +144,12 @@ class TestCellIsolation(IntegrationTestCase):
 		with allow_shared_ddl():
 			frappe.db.sql(change)
 		frappe.db.rollback()
+
+	@staticmethod
+	def set_guard_mode(mode: str):
+		# committed: a SET in a transaction that rolls back is undone, and would leak the mode into later tests
+		frappe.db.sql(f"SET {GUARD_SETTING} TO '{mode}'")
+		frappe.db.commit()
 
 	def test_clearing_a_log_table_keeps_other_sites_rows(self):
 		insert = 'INSERT INTO "tabScheduled Job Log" (name, creation, modified) VALUES (%s, %s, %s)'
