@@ -8,9 +8,6 @@ from frappe import _
 CELL_SCHEMA = "frappe_cell"
 ROLE_MAP = f"{CELL_SCHEMA}.site_roles"
 TENANT_FUNCTION = f"{CELL_SCHEMA}.site_tenant_for_role"
-SHARED_TENANT_PREFIX = "@"
-# a policy cannot name the columns of tabDefaultValue: Postgres would refuse to change their types
-SHARED_TENANTS_FUNCTION = f"{CELL_SCHEMA}.shared_tenants"
 
 
 def get_cell_owner() -> str:
@@ -49,16 +46,8 @@ def setup_cell_roles(owner: str):
 			LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog
 			AS $$ SELECT tenant FROM {ROLE_MAP} WHERE role_name = role $$""",
 		f"REVOKE ALL ON FUNCTION {TENANT_FUNCTION}(name) FROM PUBLIC",
-		# the tenants of the shared rows that the current site reads: frappe, and its installed apps
-		f"""CREATE OR REPLACE FUNCTION {SHARED_TENANTS_FUNCTION}() RETURNS text[]
-			LANGUAGE sql STABLE SET search_path = pg_catalog
-			AS $$ SELECT ARRAY(SELECT '{SHARED_TENANT_PREFIX}' || jsonb_array_elements_text(defvalue::jsonb)
-			FROM public."tabDefaultValue" WHERE parent = '__global' AND defkey = 'installed_apps')
-			|| '{SHARED_TENANT_PREFIX}frappe'::text $$""",
-		f"REVOKE ALL ON FUNCTION {SHARED_TENANTS_FUNCTION}() FROM PUBLIC",
 		"GRANT USAGE ON SCHEMA {schema} TO {group}",
 		"GRANT EXECUTE ON FUNCTION {function}(name) TO {group}",
-		"GRANT EXECUTE ON FUNCTION {shared_tenants}() TO {group}",
 		"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {group}",
 		"GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {group}",
 		"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {group}",
@@ -67,12 +56,7 @@ def setup_cell_roles(owner: str):
 	for statement in statements:
 		frappe.db.sql(
 			sql.SQL(statement)
-			.format(
-				schema=sql.Identifier(CELL_SCHEMA),
-				group=group,
-				function=sql.SQL(TENANT_FUNCTION),
-				shared_tenants=sql.SQL(SHARED_TENANTS_FUNCTION),
-			)
+			.format(schema=sql.Identifier(CELL_SCHEMA), group=group, function=sql.SQL(TENANT_FUNCTION))
 			.as_string()
 		)
 

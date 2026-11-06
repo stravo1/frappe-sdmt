@@ -4,13 +4,7 @@ from psycopg import sql
 
 import frappe
 from frappe.database.postgres.custom_values import CUSTOM_COLUMN
-from frappe.database.postgres.site_roles import (
-	SHARED_TENANT_PREFIX,
-	SHARED_TENANTS_FUNCTION,
-	TENANT_FUNCTION,
-	get_cell_owner,
-	get_group_role,
-)
+from frappe.database.postgres.site_roles import CELL_SCHEMA, TENANT_FUNCTION, get_cell_owner, get_group_role
 
 TENANT_COLUMN = "tenant"
 TENANT_SETTING = "frappe.tenant"
@@ -28,19 +22,23 @@ SITE_POLICY_CONDITION = f"{TENANT_COLUMN} = (SELECT {TENANT_FUNCTION}(current_us
 META_TABLES = frozenset(
 	("tabDocType", "tabDocField", "tabDocPerm", "tabDocType Action", "tabDocType Link", "tabDocType State")
 )
+SHARED_TENANT_PREFIX = "@"
 META_TENANT_SETTING = "frappe.meta_tenant"
 META_TENANT_EXPRESSION = f"NULLIF(current_setting('{META_TENANT_SETTING}'::text, true), ''::text)"
-META_DEFAULT_EXPRESSION = (
+# a site role's own tenant, else the app whose shared rows install and migrate write, else the owner's site
+OWN_TENANT_EXPRESSION = (
 	f"COALESCE({TENANT_FUNCTION}(CURRENT_USER), ({META_TENANT_EXPRESSION})::character varying, "
 	f"({OWNER_TENANT_EXPRESSION})::character varying)"
 )
-# while install and migrate write an app's shared rows, the owner sees only those in meta tables
-META_POLICY_NAME = "meta_isolation"
-META_POLICY_CONDITION = (
-	f"{TENANT_COLUMN} = (SELECT COALESCE({META_TENANT_EXPRESSION}, {OWNER_TENANT_EXPRESSION}))"
-)
-SHARED_POLICY_NAME = "shared_rows"
-SHARED_POLICY_CONDITION = f"{TENANT_COLUMN}::text = ANY ((SELECT {SHARED_TENANTS_FUNCTION}())::text[])"
+# a policy cannot name the columns of tabDefaultValue: Postgres would refuse to change their types
+META_TENANTS_FUNCTION = f"{CELL_SCHEMA}.meta_tenants"
+# one condition for reads, so that the primary key, which starts with tenant, still finds a row
+META_POLICY_NAME = "meta_rows"
+META_READ_CONDITION = f"{TENANT_COLUMN}::text = ANY ((SELECT {META_TENANTS_FUNCTION}())::text[])"
+OWN_TENANT_CONDITION = f"{TENANT_COLUMN} = (SELECT {OWN_TENANT_EXPRESSION})"
+# restrictive: the read condition would otherwise let a session change and delete shared rows
+META_UPDATE_POLICY_NAME = "meta_update_own"
+META_DELETE_POLICY_NAME = "meta_delete_own"
 INDEX_COLUMNS_PATTERN = re.compile(r"(USING \w+ \()")
 SITE_SCHEMA_PREFIX = "t_"
 
@@ -70,7 +68,7 @@ class TenantTable:
 
 	@property
 	def tenant_default(self) -> str:
-		return META_DEFAULT_EXPRESSION if self.is_meta_table else TENANT_EXPRESSION
+		return OWN_TENANT_EXPRESSION if self.is_meta_table else TENANT_EXPRESSION
 
 	def ensure(self):
 		self.add_tenant_column()
@@ -145,30 +143,52 @@ class TenantTable:
 		owner = get_cell_owner() if frappe.conf.get("cell") else frappe.db.user
 		group = get_group_role(owner)
 		if self.is_meta_table:
-			if self.has_policy(POLICY_NAME):
-				frappe.db.sql(f'DROP POLICY "{POLICY_NAME}" ON {self.quoted_name}')
-			self.ensure_policy(META_POLICY_NAME, [owner], META_POLICY_CONDITION)
-			self.ensure_policy(SHARED_POLICY_NAME, [owner, group], SHARED_POLICY_CONDITION, command="SELECT")
-		else:
-			self.ensure_policy(POLICY_NAME, [owner], POLICY_CONDITION)
-		self.ensure_policy(SITE_POLICY_NAME, [group], SITE_POLICY_CONDITION)
+			self.enable_meta_policies([owner, group])
+			return
+		self.ensure_policy(POLICY_NAME, [owner], POLICY_CONDITION, check=POLICY_CONDITION)
+		self.ensure_policy(SITE_POLICY_NAME, [group], SITE_POLICY_CONDITION, check=SITE_POLICY_CONDITION)
 
-	def ensure_policy(self, name: str, roles: list[str], condition: str, command: str = "ALL"):
+	def enable_meta_policies(self, roles: list[str]):
+		policies = {META_POLICY_NAME, META_UPDATE_POLICY_NAME, META_DELETE_POLICY_NAME}
+		for name in set(self.get_policy_names()) - policies:
+			frappe.db.sql(
+				sql.SQL("DROP POLICY {} ON {}")
+				.format(sql.Identifier(name), sql.Identifier(self.table_name))
+				.as_string()
+			)
+		self.ensure_policy(META_POLICY_NAME, roles, META_READ_CONDITION, check=OWN_TENANT_CONDITION)
+		for name, command in ((META_UPDATE_POLICY_NAME, "UPDATE"), (META_DELETE_POLICY_NAME, "DELETE")):
+			self.ensure_policy(name, roles, OWN_TENANT_CONDITION, command=command, restrictive=True)
+
+	def ensure_policy(
+		self,
+		name: str,
+		roles: list[str],
+		condition: str,
+		command: str = "ALL",
+		check: str | None = None,
+		restrictive: bool = False,
+	):
 		if self.has_policy(name, roles):
 			return
 		frappe.db.sql(f'DROP POLICY IF EXISTS "{name}" ON {self.quoted_name}')
-		check = sql.SQL("") if command == "SELECT" else sql.SQL(" WITH CHECK ({})").format(sql.SQL(condition))
 		frappe.db.sql(
-			sql.SQL("CREATE POLICY {} ON {} FOR {} TO {} USING ({}){}")
+			sql.SQL("CREATE POLICY {} ON {} AS {} FOR {} TO {} USING ({}){}")
 			.format(
 				sql.Identifier(name),
 				sql.Identifier(self.table_name),
+				sql.SQL("RESTRICTIVE" if restrictive else "PERMISSIVE"),
 				sql.SQL(command),
 				sql.SQL(", ").join(map(sql.Identifier, roles)),
 				sql.SQL(condition),
-				check,
+				sql.SQL(" WITH CHECK ({})").format(sql.SQL(check)) if check else sql.SQL(""),
 			)
 			.as_string()
+		)
+
+	def get_policy_names(self) -> list[str]:
+		return frappe.db.sql(
+			"SELECT polname FROM pg_policy WHERE polrelid = to_regclass(%s)", (self.quoted_name,), pluck=True
 		)
 
 	@property
@@ -280,8 +300,26 @@ class TenantTable:
 		return ", ".join(f'"{column}"' for column in [TENANT_COLUMN, *columns])
 
 
+def ensure_meta_tenants_function(owner: str):
+	"""The tenants whose meta rows the session reads: its own, frappe's, and its installed apps'."""
+	frappe.db.sql(
+		f"""CREATE OR REPLACE FUNCTION {META_TENANTS_FUNCTION}() RETURNS text[]
+		LANGUAGE sql STABLE SET search_path = pg_catalog
+		AS $$ SELECT ARRAY[({OWN_TENANT_EXPRESSION})::text, '{get_shared_tenant("frappe")}']
+		|| ARRAY(SELECT '{SHARED_TENANT_PREFIX}' || jsonb_array_elements_text(defvalue::jsonb)
+		FROM public."tabDefaultValue" WHERE parent = '__global' AND defkey = 'installed_apps') $$"""
+	)
+	frappe.db.sql(f"REVOKE ALL ON FUNCTION {META_TENANTS_FUNCTION}() FROM PUBLIC")
+	frappe.db.sql(
+		sql.SQL("GRANT EXECUTE ON FUNCTION {}() TO {}")
+		.format(sql.SQL(META_TENANTS_FUNCTION), sql.Identifier(get_group_role(owner)))
+		.as_string()
+	)
+
+
 def ensure_tenant_tables(table_names: list[str] | None = None):
 	"""Bring the given tables, or every table in the schema, into the multi-tenant shape."""
+	ensure_meta_tenants_function(get_cell_owner() if frappe.conf.get("cell") else frappe.db.user)
 	for table_name in table_names or frappe.db.get_tables(cached=False):
 		TenantTable(table_name).ensure()
 
