@@ -21,6 +21,7 @@ from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.database import get_db
 from frappe.database.postgres.site_registry import (
 	DOMAINS_TABLE,
+	MIGRATIONS_TABLE,
 	SITES_TABLE,
 	finish_migration,
 	get_migrated_sites,
@@ -381,6 +382,8 @@ class TestSiteRoles(IntegrationTestCase):
 		site = frappe.local.site
 		with Cell(frappe.conf.cell).get_registry_connection() as registry:
 			registry.autocommit = True
+			if registry.execute(f"SELECT 1 FROM {MIGRATIONS_TABLE} WHERE finished_at IS NULL").fetchone():
+				self.skipTest("a migration of the cell is not finished, and a new run would close it")
 			first, resumed = start_migration(registry, new_run=True)
 			self.assertFalse(resumed)
 			self.assertNotIn(site, get_migrated_sites(registry, first))
