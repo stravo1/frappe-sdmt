@@ -72,7 +72,9 @@ def sync_all(force=0, reset_permissions=False):
 	frappe.clear_cache()
 
 
-def sync_for(app_name, force=0, reset_permissions=False):
+def sync_for(app_name, force=0, reset_permissions=False, doctypes_only=False):
+	"""`doctypes_only` imports only the DocType files, which are the app's shared rows in a cell with shared
+	meta, and none of the site's own documents or rows."""
 	files = []
 
 	if app_name == "frappe":
@@ -146,6 +148,10 @@ def sync_for(app_name, force=0, reset_permissions=False):
 	# `Sidebar` now. An app that has not re-exported yet falls back to a computed base rather
 	# than to nothing, which makes dropping them safe.
 	files = get_doc_files(files=files, start_path=frappe.get_app_path(app_name), doctypes=APP_ROOTED_DOCTYPES)
+	if doctypes_only:
+		files = [
+			path for path in files if os.path.basename(os.path.dirname(os.path.dirname(path))) == "doctype"
+		]
 
 	l = len(files)
 	if l:
@@ -162,6 +168,9 @@ def sync_for(app_name, force=0, reset_permissions=False):
 
 		# print each progress bar on new line
 		print()
+
+	if doctypes_only:
+		return
 
 	if has_shared_meta():
 		sync_site_rows_of_shared_meta(app_name)

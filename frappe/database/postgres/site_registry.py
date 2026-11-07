@@ -6,6 +6,7 @@ from frappe.database.postgres.site_roles import CELL_SCHEMA
 
 SITES_TABLE = f"{CELL_SCHEMA}.sites"
 DOMAINS_TABLE = f"{CELL_SCHEMA}.domains"
+MIGRATIONS_TABLE = f"{CELL_SCHEMA}.migrations"
 
 
 def ensure_site_registry():
@@ -15,6 +16,13 @@ def ensure_site_registry():
 	)
 	# when the scheduler next visits the site; NULL is now
 	frappe.db.sql(f"ALTER TABLE {SITES_TABLE} ADD COLUMN IF NOT EXISTS next_event_at timestamptz")
+	# when the site last finished a cell migration, so that a stopped run can skip it
+	frappe.db.sql(f"ALTER TABLE {SITES_TABLE} ADD COLUMN IF NOT EXISTS migrated_at timestamptz")
+	frappe.db.sql(
+		f"""CREATE TABLE IF NOT EXISTS {MIGRATIONS_TABLE} (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+		started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz)"""
+	)
+	frappe.db.sql(f"REVOKE ALL ON {MIGRATIONS_TABLE} FROM PUBLIC")
 	frappe.db.sql(
 		f"""CREATE TABLE IF NOT EXISTS {DOMAINS_TABLE} (domain text PRIMARY KEY,
 		site text NOT NULL REFERENCES {SITES_TABLE} ON DELETE CASCADE)"""
@@ -82,6 +90,41 @@ def set_next_event_times(connection: psycopg.Connection, seconds: dict[str, floa
 			f"UPDATE {SITES_TABLE} SET next_event_at = now() + make_interval(secs => %s) WHERE name = %s",
 			[(site_seconds, site) for site, site_seconds in seconds.items()],
 		)
+
+
+def start_migration(connection: psycopg.Connection, new_run: bool) -> tuple[int, bool]:
+	"""On a plain owner connection: the unfinished migration run of the cell, else a new one.
+	Returns its id and whether it is resumed."""
+	if not new_run and (
+		row := connection.execute(
+			f"SELECT id FROM {MIGRATIONS_TABLE} WHERE finished_at IS NULL ORDER BY id DESC LIMIT 1"
+		).fetchone()
+	):
+		return row[0], True
+	connection.execute(f"UPDATE {MIGRATIONS_TABLE} SET finished_at = now() WHERE finished_at IS NULL")
+	return connection.execute(f"INSERT INTO {MIGRATIONS_TABLE} DEFAULT VALUES RETURNING id").fetchone()[
+		0
+	], False
+
+
+def get_migrated_sites(connection: psycopg.Connection, migration: int) -> set[str]:
+	"""The sites that finished since the run started."""
+	return {
+		row[0]
+		for row in connection.execute(
+			f"""SELECT s.name FROM {SITES_TABLE} s, {MIGRATIONS_TABLE} m
+			WHERE m.id = %s AND s.migrated_at >= m.started_at""",
+			(migration,),
+		)
+	}
+
+
+def set_site_migrated(connection: psycopg.Connection, site: str):
+	connection.execute(f"UPDATE {SITES_TABLE} SET migrated_at = now() WHERE name = %s", (site,))
+
+
+def finish_migration(connection: psycopg.Connection, migration: int):
+	connection.execute(f"UPDATE {MIGRATIONS_TABLE} SET finished_at = now() WHERE id = %s", (migration,))
 
 
 def get_domain_site(connection: psycopg.Connection, domain: str) -> str | None:

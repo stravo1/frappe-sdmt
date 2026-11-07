@@ -138,12 +138,20 @@ class SiteMigration:
 					fg="yellow",
 				)
 
-	@atomic
 	def run_schema_updates(self):
 		"""Run patches as defined in patches.txt, sync schema changes as defined in the {doctype}.json files"""
+		self.run_pre_model_sync_patches()
+		self.run_model_sync()
+
+	@atomic
+	def run_pre_model_sync_patches(self):
 		frappe.modules.patch_handler.run_all(
 			skip_failing=self.skip_failing, patch_type=PatchType.pre_model_sync
 		)
+
+	@atomic
+	def run_model_sync(self):
+		"""Sync the {doctype}.json files, then run the patches that need the new schema."""
 		frappe.model.sync.sync_all()
 		frappe.modules.patch_handler.run_all(
 			skip_failing=self.skip_failing, patch_type=PatchType.post_model_sync

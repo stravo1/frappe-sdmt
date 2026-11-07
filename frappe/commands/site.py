@@ -199,6 +199,35 @@ def share_cell_meta(cell, db_root_username, db_root_password):
 	)
 
 
+@click.command("migrate-cell")
+@click.argument("cell")
+@click.option("--workers", default=4, type=int, help="Sites that migrate at the same time")
+@click.option("--skip-failing", is_flag=True, help="Skip a failing patch and go on with the site")
+@click.option(
+	"--new-run", is_flag=True, help="Migrate every site again, also when the last run did not finish"
+)
+def migrate_cell(cell, workers, skip_failing, new_run):
+	"Migrate every site of a cell, with the sites up. A second run resumes an unfinished one"
+	from frappe.cell import Cell
+	from frappe.cell_migration import CellMigration
+
+	failures = CellMigration(
+		Cell(cell, sites_path=os.path.abspath(".")),
+		workers=workers,
+		skip_failing=skip_failing,
+		new_run=new_run,
+	).run()
+	if failures:
+		click.secho(
+			frappe._("{0} sites failed. Run migrate-cell again to retry them:").format(len(failures)),
+			fg="red",
+		)
+		for site, error in sorted(failures.items()):
+			click.echo(f"{site}: {error}")
+		sys.exit(1)
+	click.secho(frappe._("Cell {0} is migrated.").format(cell), fg="green")
+
+
 @click.command("upgrade-cell-roles")
 @click.argument("cell")
 @click.option("--db-root-username", required=True, help="Postgres superuser")
@@ -1915,6 +1944,7 @@ def sync_desktop_icons(context: CliCtxObj):
 commands = [
 	new_cell,
 	share_cell_meta,
+	migrate_cell,
 	upgrade_cell_roles,
 	suspend_site,
 	resume_site,

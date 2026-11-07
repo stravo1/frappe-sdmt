@@ -19,7 +19,15 @@ from frappe.cell import (
 )
 from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.database import get_db
-from frappe.database.postgres.site_registry import DOMAINS_TABLE, SITES_TABLE, register_site
+from frappe.database.postgres.site_registry import (
+	DOMAINS_TABLE,
+	SITES_TABLE,
+	finish_migration,
+	get_migrated_sites,
+	register_site,
+	set_site_migrated,
+	start_migration,
+)
 from frappe.database.postgres.site_roles import (
 	create_site_role,
 	drop_site_role,
@@ -368,6 +376,23 @@ class TestSiteRoles(IntegrationTestCase):
 		with patch.object(frappe.app, "_site", None):
 			name, _ = middleware.get_directory_loader(frappe.local.sites_path)(file_name)
 		self.assertEqual(name, file_name)
+
+	def test_a_stopped_cell_migration_resumes(self):
+		site = frappe.local.site
+		with Cell(frappe.conf.cell).get_registry_connection() as registry:
+			registry.autocommit = True
+			first, resumed = start_migration(registry, new_run=True)
+			self.assertFalse(resumed)
+			self.assertNotIn(site, get_migrated_sites(registry, first))
+			set_site_migrated(registry, site)
+			self.assertEqual(start_migration(registry, new_run=False), (first, True))
+			self.assertIn(site, get_migrated_sites(registry, first))
+
+			finish_migration(registry, first)
+			second, resumed = start_migration(registry, new_run=False)
+			self.assertFalse(resumed)
+			self.assertGreater(second, first)
+			finish_migration(registry, second)
 
 	def test_the_scheduler_skips_a_site_until_its_next_event(self):
 		site, cell = frappe.local.site, Cell(frappe.conf.cell)
