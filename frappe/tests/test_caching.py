@@ -1,5 +1,5 @@
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.core.doctype.doctype.test_doctype import new_doctype
@@ -130,6 +130,17 @@ class TestRedisCache(FrappeAPITestCase):
 		self.assertEqual(calculate_area(10), 314)
 		self.assertEqual(function_call_count, 3)
 		calculate_area.clear_cache()
+
+	def test_clearing_reads_no_other_keys(self):
+		@redis_cache
+		def get_answer() -> int:
+			return 42
+
+		get_answer()
+		with patch.object(frappe.cache, "keys") as keys:
+			get_answer.clear_cache()
+		keys.assert_not_called()
+		self.assertFalse(frappe.cache.exists(f"{get_answer.__module__}.{get_answer.__qualname__}"))
 
 	def test_redis_cache_without_params(self):
 		function_call_count = 0

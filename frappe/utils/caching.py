@@ -8,6 +8,8 @@ from contextlib import suppress
 from functools import wraps
 from types import NoneType
 
+import redis
+
 import frappe
 
 _SITE_CACHE = defaultdict(dict)
@@ -182,27 +184,31 @@ def redis_cache(ttl: int | None = 3600, user: str | bool | None = None, shared: 
 	def wrapper(func: Callable | None = None) -> Callable:
 		func_key = f"{func.__module__}.{func.__qualname__}"
 
+		def get_hash_name() -> str:
+			"""One hash for the function, with a field for each call: clearing it is one delete, where a
+			pattern delete would read every key of every site that shares the Redis cache."""
+			cache_user = frappe.session.user if user is True else user
+			return f"user:{cache_user}:{func_key}" if cache_user else func_key
+
 		def clear_cache():
-			frappe.cache.delete_keys(func_key, user=user, shared=shared)
+			frappe.cache.delete_value(get_hash_name(), shared=shared)
 
 		func.clear_cache = clear_cache
 		func.ttl = ttl if not callable(ttl) else 3600
 
 		@wraps(func)
 		def redis_cache_wrapper(*args, **kwargs):
-			func_call_key = f"{func_key}::{hash(__generate_request_cache_key(args, kwargs))}"
-			cached_val = frappe.cache.get_value(func_call_key, user=user, shared=shared)
-			if cached_val is not None:
+			name, field = get_hash_name(), str(hash(__generate_request_cache_key(args, kwargs)))
+			cached_val = frappe.cache.hget(name, field, shared=shared)
+			# None is also a result that the function can return
+			if cached_val is not None or frappe.cache.hexists(name, field, shared=shared):
 				return cached_val
 
-			# Edge Case: None can mean two things: cache miss or the result itself is `None`
-			# RedisWrapper doesn't give us any way to handle this cleanly.
-			if frappe.cache.exists(func_call_key, user=user, shared=shared):
-				return frappe.cache.get_value(func_call_key, user=user, shared=shared, use_local_cache=False)
-
 			val = func(*args, **kwargs)
-			ttl = getattr(func, "ttl", 3600)
-			frappe.cache.set_value(func_call_key, val, expires_in_sec=ttl, user=user, shared=shared)
+			frappe.cache.hset(name, field, val, shared=shared)
+			if expiry := getattr(func, "ttl", 3600):
+				with suppress(redis.exceptions.ConnectionError):
+					frappe.cache.hexpire(frappe.cache.make_key(name, shared=shared), expiry, field)
 			return val
 
 		return redis_cache_wrapper
