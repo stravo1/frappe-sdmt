@@ -81,10 +81,27 @@ def create_site_role(owner: str, tenant: str, site_schema: str) -> tuple[str, st
 		.as_string()
 	)
 	frappe.db.sql(f"INSERT INTO {ROLE_MAP} (role_name, tenant) VALUES (%s, %s)", (role, tenant))
+	set_site_statement_timeout(role)
 	schema = sql.Identifier(site_schema)
 	frappe.db.sql(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema).as_string())
 	frappe.db.sql(sql.SQL("GRANT USAGE, CREATE ON SCHEMA {} TO {}").format(schema, identifier).as_string())
 	return role, password
+
+
+def set_site_statement_timeout(role: str):
+	"""As the cell owner: the cell's `site_statement_timeout`, in seconds, for every session of the site role.
+	Postgres applies it at login. The cell owner has none, so install and migrate are not limited."""
+	seconds = frappe.conf.get("site_statement_timeout")
+	setting = (
+		sql.SQL("SET statement_timeout = {}").format(sql.Literal(f"{int(seconds)}s"))
+		if seconds
+		else sql.SQL("RESET statement_timeout")
+	)
+	frappe.db.sql(sql.SQL("ALTER ROLE {} {}").format(sql.Identifier(role), setting).as_string())
+
+
+def get_site_roles() -> list[str]:
+	return frappe.db.sql(f"SELECT role_name FROM {ROLE_MAP}", pluck=True)
 
 
 def check_site_role(role: str):

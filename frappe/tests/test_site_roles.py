@@ -34,6 +34,7 @@ from frappe.database.postgres.site_roles import (
 	drop_site_role,
 	get_cell_owner,
 	is_site_suspended,
+	set_site_statement_timeout,
 	uses_site_role,
 )
 from frappe.database.postgres.tenancy import get_site_schema
@@ -284,6 +285,27 @@ class TestSiteRoles(IntegrationTestCase):
 		self.addCleanup(frappe.delete_doc, "DocType", doctype.name, force=True)
 		with allow_shared_ddl():
 			frappe.db.sql(sql.SQL("COMMENT ON TABLE {} IS NULL").format(table).as_string())
+
+	def test_a_site_session_has_the_cell_statement_timeout(self):
+		role = frappe.conf.db_user
+		with patch.dict(frappe.conf, {"site_statement_timeout": 1}), allow_shared_ddl():
+			set_site_statement_timeout(role)
+		self.addCleanup(self.reset_statement_timeout, role)
+
+		with psycopg.connect(
+			dbname=frappe.conf.db_name,
+			user=role,
+			password=frappe.conf.db_password,
+			host=frappe.conf.db_host,
+			port=frappe.conf.db_port,
+		) as session:
+			self.assertEqual(session.execute("SHOW statement_timeout").fetchone()[0], "1s")
+			with self.assertRaises(psycopg.errors.QueryCanceled):
+				session.execute("SELECT pg_sleep(2)")
+
+	def reset_statement_timeout(self, role):
+		with allow_shared_ddl():
+			set_site_statement_timeout(role)
 
 	def test_site_role_has_only_the_group_membership(self):
 		self.assertEqual(frappe.db.sql("SELECT current_user")[0][0], frappe.conf.db_user)

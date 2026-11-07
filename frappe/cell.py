@@ -306,6 +306,8 @@ class Cell:
 			"shared_meta": 1,
 			# the sites of a cell share the queues, so one site cannot fill them
 			"max_queued_jobs_per_site": 200,
+			# a statement of one site that runs longer is cancelled, so it cannot hold the cell
+			"site_statement_timeout": 120,
 		}
 		config |= {key: value for key, value in db_settings.items() if value}
 
@@ -351,7 +353,11 @@ class Cell:
 		"""Upgrade the cell's policies without changing credentials of existing sites."""
 		from frappe.database.postgres.shared_ddl_guard import ALLOW_SETTING
 		from frappe.database.postgres.site_registry import ensure_site_registry, register_site
-		from frappe.database.postgres.site_roles import setup_cell_roles
+		from frappe.database.postgres.site_roles import (
+			get_site_roles,
+			set_site_statement_timeout,
+			setup_cell_roles,
+		)
 		from frappe.database.postgres.tenancy import ensure_tenant_tables
 
 		config = self.get_config()
@@ -367,6 +373,8 @@ class Cell:
 			ensure_site_registry()
 			for site, tenant in self.get_site_tenants().items():
 				register_site(site, tenant)
+			for role in get_site_roles():
+				set_site_statement_timeout(role)
 			frappe.db.sql(f'DROP TABLE IF EXISTS "{OLD_REGISTRY_TABLE}"')
 			ensure_tenant_tables()
 			frappe.db.commit()
