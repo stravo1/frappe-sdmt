@@ -3,7 +3,8 @@ import multiprocessing
 import os
 import time
 from collections.abc import Iterable
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import partial
+from multiprocessing.pool import Pool
 
 import frappe
 from frappe.cell import Cell, allow_shared_ddl
@@ -52,31 +53,23 @@ class CellMigration:
 			f"{len(sites)} sites to migrate, {len(done)} done before"
 		)
 
-		with ProcessPoolExecutor(
-			self.workers,
-			mp_context=multiprocessing.get_context("spawn"),
-			max_tasks_per_child=SITES_PER_WORKER,
-		) as executor:
-			installed_apps = dict(self.run_stage(executor, sites, before_schema=True))
+		with get_worker_pool(self.workers) as pool:
+			installed_apps = dict(self.run_stage(pool, sites, before_schema=True))
 			for site, apps in get_schema_sites(installed_apps, self.cell.sites_path).items():
-				print(
-					f"[schema] {executor.submit(sync_cell_schema, self.cell.sites_path, site, apps).result()}"
-				)
-			for site, _ in self.run_stage(executor, list(installed_apps), before_schema=False):
+				print(f"[schema] {pool.apply(sync_cell_schema, (self.cell.sites_path, site, apps))}")
+			for site, _ in self.run_stage(pool, list(installed_apps), before_schema=False):
 				set_site_migrated(registry, site)
 
 		if not self.failures:
 			finish_migration(registry, migration)
 
-	def run_stage(self, executor, sites: list[str], before_schema: bool) -> Iterable[tuple[str, list[str]]]:
+	def run_stage(self, pool: Pool, sites: list[str], before_schema: bool) -> Iterable[tuple[str, list[str]]]:
 		"""Yield each site that finished the stage, with its installed apps."""
 		stage = "before" if before_schema else "after"
-		futures = [
-			executor.submit(migrate_site, self.cell.sites_path, site, before_schema, self.skip_failing)
-			for site in sites
-		]
-		for count, future in enumerate(as_completed(futures), 1):
-			site, apps, error, seconds = future.result()
+		migrate = partial(
+			migrate_site, self.cell.sites_path, before_schema=before_schema, skip_failing=self.skip_failing
+		)
+		for count, (site, apps, error, seconds) in enumerate(pool.imap_unordered(migrate, sites), 1):
 			print(
 				f"[{stage} schema {count}/{len(sites)}] {site} {'failed: ' + error if error else 'done'} "
 				f"in {seconds:.1f}s",
@@ -86,6 +79,12 @@ class CellMigration:
 				self.failures[site] = error
 			else:
 				yield site, apps
+
+
+def get_worker_pool(workers: int) -> Pool:
+	"""A pool that replaces each worker after SITES_PER_WORKER sites. Not ProcessPoolExecutor: with
+	max_tasks_per_child it starts no new workers once the first ones exit (CPython gh-115634)."""
+	return multiprocessing.get_context("spawn").Pool(workers, maxtasksperchild=SITES_PER_WORKER)
 
 
 def get_schema_sites(installed_apps: dict[str, list[str]], sites_path: str) -> dict[str, list[str]]:
