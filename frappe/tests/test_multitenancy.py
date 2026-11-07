@@ -10,7 +10,7 @@ import psycopg
 from psycopg import sql
 
 import frappe
-from frappe.cell import Cell, allow_shared_ddl, get_site_db_address, is_multitenant
+from frappe.cell import Cell, allow_shared_ddl, get_site_db_address, has_shared_meta, is_multitenant
 from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.core.doctype.log_settings.log_settings import clear_log_table
 from frappe.custom.doctype.custom_field.custom_field import create_custom_field
@@ -20,6 +20,8 @@ from frappe.database.postgres.database import modify_query
 from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
 from frappe.database.postgres.site_roles import uses_site_role
 from frappe.database.postgres.tenancy import TENANT_SETTING, get_site_schema
+from frappe.meta_cache import LARGE_TABLES_KEY, MetaCache
+from frappe.model.meta import get_cached_meta
 from frappe.rate_limiter import RateLimiter
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, now_datetime
@@ -469,3 +471,49 @@ class TestCellLimits(IntegrationTestCase):
 
 	def test_each_site_has_its_own_request_budget(self):
 		self.assertTrue(RateLimiter(1, 60).key.decode().startswith(f"{frappe.local.site}|"))
+
+
+@skipUnless(has_shared_meta(), "needs a cell with shared meta")
+class TestCellMetaCache(IntegrationTestCase):
+	def setUp(self):
+		frappe.clear_cache(doctype="ToDo")
+
+	def start_request(self):
+		frappe.local.cache.clear()
+
+	def test_a_standard_doctype_has_one_meta_for_the_cell(self):
+		frappe.get_meta("ToDo")
+
+		self.assertIsNotNone(frappe.cache.get_value(MetaCache("ToDo").cell_key, shared=True))
+		self.assertIsNone(frappe.client_cache.get_value("doctype_meta::ToDo"))
+
+	def test_a_customized_doctype_keeps_a_meta_for_the_site(self):
+		setter = make_property_setter("ToDo", "priority", "default", "High", "Text")
+		self.addCleanup(
+			lambda: frappe.delete_doc("Property Setter", setter.name) or frappe.clear_cache(doctype="ToDo")
+		)
+
+		self.assertEqual(frappe.get_meta("ToDo").get_field("priority").default, "High")
+		self.assertIsNotNone(frappe.client_cache.get_value("doctype_meta::ToDo"))
+		if cell_meta := frappe.cache.get_value(MetaCache("ToDo").cell_key, shared=True):
+			self.assertNotEqual(cell_meta.get_field("priority").default, "High")
+
+	def test_each_request_gets_its_own_meta(self):
+		frappe.get_meta("ToDo").get_field("description").label = "Changed in one request"
+		self.start_request()
+
+		self.assertNotEqual(frappe.get_meta("ToDo").get_field("description").label, "Changed in one request")
+
+	def test_the_large_table_flag_belongs_to_the_site(self):
+		frappe.get_meta("ToDo")
+		frappe.cache.hset(LARGE_TABLES_KEY, "ToDo", True)
+		self.start_request()
+
+		self.assertTrue(frappe.get_meta("ToDo").is_large_table)
+
+	def test_a_site_without_the_app_does_not_get_the_meta(self):
+		frappe.get_meta("ToDo")
+		self.start_request()
+
+		with patch("frappe.get_installed_apps", return_value=[]):
+			self.assertIsNone(get_cached_meta("ToDo"))

@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 import frappe
 from frappe import N_, _
 from frappe.app_state import is_disabled_app_filtering_active, is_module_disabled
+from frappe.meta_cache import MetaCache
 from frappe.model import (
 	NO_VALUE_FIELDS,
 	child_table_fields,
@@ -76,18 +77,17 @@ def get_meta(doctype: "str | DocType", cached: bool = True) -> "_Meta":
 	Returns:
 	    Meta object for the given doctype.
 	"""
-	if (
-		cached
-		and isinstance(doctype, str)
-		and (meta := frappe.client_cache.get_value(f"doctype_meta::{doctype}"))
-	):
+	if cached and isinstance(doctype, str) and (meta := get_cached_meta(doctype)):
 		return meta
 
 	meta = Meta(doctype)
-
-	key = f"doctype_meta::{meta.name}"
-	frappe.client_cache.set_value(key, meta)
+	MetaCache(meta.name).set_meta(meta)
 	return meta
+
+
+def get_cached_meta(doctype: str) -> "Meta | None":
+	"""The cached meta, or None. It never loads the meta, so code that loading runs can call it."""
+	return MetaCache(doctype).get_meta()
 
 
 def get_table_meta(doctype: "str | DocType") -> "Meta":
@@ -104,11 +104,10 @@ def get_table_meta(doctype: "str | DocType") -> "Meta":
 
 
 def clear_meta_cache(doctype: str = "*"):
-	key = f"doctype_meta::{doctype}"
 	if doctype == "*":
-		frappe.client_cache.delete_keys(key)
+		MetaCache.clear_all()
 	else:
-		frappe.client_cache.delete_value(key)
+		MetaCache(doctype).clear()
 
 
 def load_meta(doctype):

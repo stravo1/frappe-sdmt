@@ -2093,12 +2093,12 @@ class Engine:
 	def _get_docfield(self, doctype: str, fieldname: str):
 		"""Core doctypes read the stored DocType: loading their meta queries Custom Field and
 		Property Setter through this engine, so `get_meta` would recurse."""
-		from frappe.model.meta import Meta
+		from frappe.model.meta import Meta, get_cached_meta
 
 		if doctype.startswith("__") or doctype in TABLES_WITHOUT_DOCTYPE:
 			return None
 
-		meta = frappe.client_cache.get_value(f"doctype_meta::{doctype}")
+		meta = get_cached_meta(doctype)
 		if meta is None:
 			try:
 				if doctype in CORE_DOCTYPES:
@@ -2118,9 +2118,11 @@ class Engine:
 		if fieldname in ("name", "modified", "creation"):
 			return False
 
+		from frappe.model.meta import get_cached_meta
+
 		try:
 			# Use cached meta to avoid recursion when loading meta
-			if (meta := frappe.client_cache.get_value(f"doctype_meta::{doctype}")) is None:
+			if (meta := get_cached_meta(doctype)) is None:
 				return True
 
 			if (df := meta.get_field(fieldname)) is None:
