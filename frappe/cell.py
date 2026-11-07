@@ -145,10 +145,15 @@ def get_site_for_host(host: str, sites_path: str) -> str:
 
 
 def find_domain_site(domain: str, sites_path: str) -> str | None:
+	from frappe.cell_directory import get_cell_directory
+
 	site, expires = _domain_sites.get(domain, (None, 0.0))
 	if expires > time.monotonic():
 		return site
-	site = next(filter(None, (cell.get_domain_site(domain) for cell in Cell.get_cells(sites_path))), None)
+	if directory := get_cell_directory(sites_path):
+		site = directory.get_domain_site(domain)
+	else:
+		site = next(filter(None, (cell.get_domain_site(domain) for cell in Cell.get_cells(sites_path))), None)
 	if len(_domain_sites) >= DOMAIN_LOOKUP_LIMIT:
 		_domain_sites.clear()
 	_domain_sites[domain] = (site, time.monotonic() + DOMAIN_LOOKUP_SECONDS)
@@ -354,6 +359,7 @@ class Cell:
 
 	def upgrade_roles(self, root_login: str, root_password: str):
 		"""Upgrade the cell's policies without changing credentials of existing sites."""
+		from frappe.cell_directory import get_cell_directory
 		from frappe.database.postgres.shared_ddl_guard import ALLOW_SETTING
 		from frappe.database.postgres.site_registry import ensure_site_registry, register_site
 		from frappe.database.postgres.site_roles import (
@@ -381,6 +387,8 @@ class Cell:
 			frappe.db.sql(f'DROP TABLE IF EXISTS "{OLD_REGISTRY_TABLE}"')
 			ensure_tenant_tables()
 			frappe.db.commit()
+			if directory := get_cell_directory(self.sites_path):
+				directory.sync()
 		finally:
 			frappe.destroy()
 

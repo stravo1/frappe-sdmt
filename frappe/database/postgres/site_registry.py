@@ -38,6 +38,13 @@ def ensure_site_registry():
 	frappe.db.sql(f"REVOKE ALL ON FUNCTION {SITE_NAME_FUNCTION}(text) FROM PUBLIC")
 
 
+def get_directory():
+	"""The bench's cell directory, when it has one and the current cell is known."""
+	from frappe.cell_directory import get_cell_directory
+
+	return frappe.conf.get("cell") and get_cell_directory(frappe.local.sites_path)
+
+
 def register_site(site: str, tenant: str):
 	"""As the cell owner. The site's own name is its first domain."""
 	frappe.db.sql(
@@ -46,16 +53,24 @@ def register_site(site: str, tenant: str):
 	frappe.db.sql(
 		f"INSERT INTO {DOMAINS_TABLE} (domain, site) VALUES (%s, %s) ON CONFLICT DO NOTHING", (site, site)
 	)
+	if directory := get_directory():
+		directory.add_domain(frappe.conf.cell, site, site)
 
 
 def unregister_site(tenant: str):
 	"""As the cell owner. Its domains go with it."""
-	frappe.db.sql(f"DELETE FROM {SITES_TABLE} WHERE tenant = %s", (tenant,))
+	sites = frappe.db.sql(
+		f"DELETE FROM {SITES_TABLE} WHERE tenant = %s RETURNING name", (tenant,), pluck=True
+	)
+	if sites and (directory := get_directory()):
+		directory.remove_site(frappe.conf.cell, sites[0])
 
 
 def add_domain(site: str, domain: str):
 	"""As the cell owner."""
 	frappe.db.sql(f"INSERT INTO {DOMAINS_TABLE} (domain, site) VALUES (%s, %s)", (domain, site))
+	if directory := get_directory():
+		directory.add_domain(frappe.conf.cell, site, domain)
 
 
 def remove_domain(site: str, domain: str):
@@ -68,6 +83,8 @@ def remove_domain(site: str, domain: str):
 		f"DELETE FROM {DOMAINS_TABLE} WHERE domain = %s AND site = %s RETURNING domain", (domain, site)
 	):
 		frappe.throw(_("{0} is not a domain of site {1}").format(domain, site), title=_("Invalid Domain"))
+	if directory := get_directory():
+		directory.remove_domain(frappe.conf.cell, domain)
 
 
 def get_site_domains(site: str) -> list[str]:

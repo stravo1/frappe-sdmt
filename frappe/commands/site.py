@@ -185,6 +185,40 @@ def new_cell(
 	click.secho(f"Cell {cell} created. Add sites with: bench new-site <site> --cell {cell}", fg="green")
 
 
+@click.command("new-cell-directory")
+@click.option("--db-name", required=True, help="Name of the new Postgres database, also its owner role")
+@click.option("--db-password", required=True, help="Password for the owner role")
+@click.option("--db-host", help="Database host")
+@click.option("--db-port", type=int, help="Database port")
+@click.option("--db-root-username", required=True, help="Postgres superuser that creates the database")
+@click.option("--db-root-password", default="", help="Password of the Postgres superuser")
+def new_cell_directory(db_name, db_password, db_host, db_port, db_root_username, db_root_password):
+	"Create the cell directory: one index of the domains of every cell, then fill it from the registries"
+	from frappe.cell_directory import CellDirectory
+
+	directory = CellDirectory(os.path.abspath("."))
+	directory.create(
+		db_name, db_password, db_root_username, db_root_password, db_host=db_host, db_port=db_port
+	)
+	click.secho(f"Cell directory created with {directory.sync()} domains", fg="green")
+
+
+@click.command("sync-cell-directory")
+def sync_cell_directory():
+	"Rebuild the cell directory from the registries of the cells"
+	from frappe.cell_directory import CellDirectory
+
+	print(f"{CellDirectory(os.path.abspath('.')).sync()} domains")
+
+
+@click.command("cell-router-map")
+def cell_router_map():
+	"Print an nginx map from each host to its cell, for a router in front of the cells"
+	from frappe.cell_directory import CellDirectory
+
+	print(CellDirectory(os.path.abspath(".")).get_router_map(), end="")
+
+
 @click.command("share-cell-meta")
 @click.argument("cell")
 @click.option("--db-root-username", required=True, help="Postgres superuser")
@@ -1996,6 +2030,9 @@ def sync_desktop_icons(context: CliCtxObj):
 
 commands = [
 	new_cell,
+	new_cell_directory,
+	sync_cell_directory,
+	cell_router_map,
 	share_cell_meta,
 	migrate_cell,
 	upgrade_cell_roles,
