@@ -11,22 +11,55 @@ import frappe
 from frappe import _
 from frappe.utils import cint
 
+# a request slot that no request releases, after a crash, stops counting after this long
+REQUEST_SLOT_SECONDS = 300
+
 
 def apply():
 	rate_limit = frappe.conf.rate_limit
 	if rate_limit:
 		frappe.local.rate_limiter = RateLimiter(rate_limit["limit"], rate_limit["window"])
 		frappe.local.rate_limiter.apply()
+	if limit := cint(frappe.conf.max_concurrent_requests_per_site):
+		frappe.local.site_request_slot = SiteRequestSlot(limit)
+		frappe.local.site_request_slot.take()
 
 
 def update():
 	if hasattr(frappe.local, "rate_limiter"):
 		frappe.local.rate_limiter.update()
+	if hasattr(frappe.local, "site_request_slot"):
+		frappe.local.site_request_slot.release()
 
 
 def respond():
 	if hasattr(frappe.local, "rate_limiter"):
 		return frappe.local.rate_limiter.respond()
+
+
+class SiteRequestSlot:
+	"""One of the site's `max_concurrent_requests_per_site` slots. The sites of a bench share its web
+	workers: the time budget counts a request when it ends, so only this cap stops one site from holding
+	every worker with slow requests. The slots are members of a Redis sorted set, scored by start time."""
+
+	def __init__(self, limit: int):
+		self.limit = limit
+		self.key = frappe.cache.make_key("concurrent-requests")
+		self.member = frappe.generate_hash(length=16)
+
+	def take(self):
+		now = time.time()
+		pipeline = frappe.cache.pipeline()
+		pipeline.zremrangebyscore(self.key, 0, now - REQUEST_SLOT_SECONDS)
+		pipeline.zadd(self.key, {self.member: now})
+		pipeline.zcard(self.key)
+		pipeline.expire(self.key, REQUEST_SLOT_SECONDS)
+		if pipeline.execute()[2] > self.limit:
+			self.release()
+			raise frappe.TooManyRequestsError
+
+	def release(self):
+		frappe.cache.zrem(self.key, self.member)
 
 
 class RateLimiter:

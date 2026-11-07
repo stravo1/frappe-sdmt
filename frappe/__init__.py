@@ -409,10 +409,13 @@ def connect(site: str | None = None, db_name: str | None = None, set_admin_as_us
 		assert db_user, "site must be fully initialized, db_user missing"
 		assert db_password, "site must be fully initialized, db_password missing"
 
+	from frappe.cell import get_site_db_address
+
+	db_host, db_port = get_site_db_address()
 	local.db = get_db(
 		socket=conf.db_socket,
-		host=conf.db_host,
-		port=conf.db_port,
+		host=db_host,
+		port=db_port,
 		user=db_user,
 		password=db_password,
 		cur_db_name=db_name_,

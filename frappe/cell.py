@@ -121,6 +121,19 @@ def shared_meta(app: str):
 			frappe.db.sql(f"RESET {META_TENANT_SETTING}")
 
 
+def get_site_db_address() -> tuple[str | None, int | None]:
+	"""The host and port of the current site's connection. A site that logs in as its own role can go
+	through a pooler in transaction mode, `site_db_host` and `site_db_port` in the cell config: its sessions
+	differ only by role, and the pooler keeps one pool for each role. The cell owner sets frappe.tenant for
+	each session, so it and sites that log in as it connect directly."""
+	from frappe.database.postgres.site_roles import uses_site_role
+
+	conf = frappe.local.conf
+	if conf.get("site_db_port") and uses_site_role():
+		return conf.get("site_db_host") or conf.db_host, conf.site_db_port
+	return conf.db_host, conf.db_port
+
+
 def set_site_suspended(suspended: bool):
 	"""Postgres refuses every new connection of a suspended site. Suspending also ends its open sessions."""
 	from frappe.database.postgres.site_roles import set_site_role_login, uses_site_role
@@ -315,6 +328,8 @@ class Cell:
 			"site_statement_timeout": 120,
 			# each site's budget of request time: 60 seconds in each minute, then 429 until the next one
 			"rate_limit": {"limit": 60, "window": 60},
+			# the budget counts a request when it ends; this caps the web workers that one site holds
+			"max_concurrent_requests_per_site": 4,
 			"server_script_cpu_limit": 10,
 		}
 		config |= {key: value for key, value in db_settings.items() if value}

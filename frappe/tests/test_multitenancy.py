@@ -4,12 +4,13 @@ import os
 import shutil
 import tempfile
 from unittest import skipUnless
+from unittest.mock import patch
 
 import psycopg
 from psycopg import sql
 
 import frappe
-from frappe.cell import Cell, allow_shared_ddl, is_multitenant
+from frappe.cell import Cell, allow_shared_ddl, get_site_db_address, is_multitenant
 from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.core.doctype.log_settings.log_settings import clear_log_table
 from frappe.custom.doctype.custom_field.custom_field import create_custom_field
@@ -459,6 +460,12 @@ class TestCellLimits(IntegrationTestCase):
 	def test_the_row_estimate_counts_only_the_site_rows(self):
 		frappe.cache.delete_value("estimate_count::tabToDo")
 		self.assertEqual(frappe.db.estimate_count("ToDo"), frappe.db.count("ToDo"))
+
+	def test_only_a_site_role_connects_through_the_pooler(self):
+		with patch.dict(frappe.conf, {"site_db_host": "pooler", "site_db_port": 6432}):
+			self.assertEqual(get_site_db_address(), ("pooler", 6432))
+			with patch.dict(frappe.conf, {"db_user": Cell(frappe.conf.cell).get_config()["db_user"]}):
+				self.assertEqual(get_site_db_address(), (frappe.conf.db_host, frappe.conf.db_port))
 
 	def test_each_site_has_its_own_request_budget(self):
 		self.assertTrue(RateLimiter(1, 60).key.decode().startswith(f"{frappe.local.site}|"))

@@ -9,12 +9,23 @@ from werkzeug.wrappers import Response
 
 import frappe
 import frappe.rate_limiter
-from frappe.rate_limiter import RateLimiter, rate_limit
+from frappe.rate_limiter import RateLimiter, SiteRequestSlot, rate_limit
 from frappe.tests import IntegrationTestCase
 from frappe.utils import cint, set_request
 
 
 class TestRateLimiter(IntegrationTestCase):
+	def test_a_site_cannot_run_more_requests_at_once_than_its_cap(self):
+		first, second = SiteRequestSlot(1), SiteRequestSlot(1)
+		first.take()
+		self.addCleanup(first.release)
+		with self.assertRaises(frappe.TooManyRequestsError):
+			second.take()
+
+		first.release()
+		second.take()
+		second.release()
+
 	def test_apply_with_limit(self):
 		frappe.conf.rate_limit = {"window": 86400, "limit": 1}
 		frappe.rate_limiter.apply()
