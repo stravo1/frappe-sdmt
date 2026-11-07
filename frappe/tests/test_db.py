@@ -2,7 +2,9 @@
 # License: MIT. See LICENSE
 
 import datetime
+import gc
 import sqlite3
+import weakref
 from math import ceil
 from random import choice
 from unittest.mock import patch
@@ -3077,6 +3079,38 @@ class TestDbConnectWithEnvCredentials(IntegrationTestCase):
 		frappe.init(self.current_site, force=True)
 		frappe.connect()
 		frappe.db.connect()
+
+
+class TestConnectionLifetime(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.current_site = frappe.local.site
+
+	def tearDown(self):
+		frappe.init(self.current_site, force=True)
+		frappe.connect()
+
+	def test_a_dropped_database_closes_its_connection_at_once(self):
+		test_db = frappe.local.db
+		frappe.connect()
+		dropped_db = frappe.local.db
+		frappe.local.db = test_db
+		dropped_db.sql("select 1")
+		connection = weakref.ref(dropped_db._conn)
+
+		gc.disable()
+		try:
+			del dropped_db
+			self.assertIsNone(connection())
+		finally:
+			gc.enable()
+
+	def test_init_for_a_request_leaves_no_connection(self):
+		frappe.db.close()
+		frappe.client_cache.delete_value("installed_app_modules")
+		frappe.init(self.current_site, force=True, is_request=True)
+		self.assertIsNone(getattr(frappe.local, "db", None))
 
 
 class TestMariaDBExceptionUtil(IntegrationTestCase):

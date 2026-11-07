@@ -3,6 +3,7 @@
 
 import re
 import string
+import weakref
 from collections.abc import KeysView, ValuesView
 from functools import cached_property, wraps
 
@@ -196,8 +197,9 @@ class LazyMogrify(LazyString):
 		self.values = values
 		# The connection that produced the query. Without it this falls back to `frappe.db`,
 		# which is only correct while the query came from the primary database -- a replica or
-		# the log database would otherwise be mogrified by the wrong driver.
-		self.db = db
+		# the log database would otherwise be mogrified by the wrong driver. A weak proxy:
+		# `db.last_query` holds this object, and a cycle would keep a dropped connection open.
+		self.db = weakref.proxy(db) if db else None
 
 	def _setup(self) -> str:
 		return (self.db or frappe.db).mogrify(self.query, self.values)

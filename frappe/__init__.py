@@ -363,7 +363,12 @@ def init(
 	if not cache or not client_cache:
 		setup_redis_cache_connection()
 
+	had_db = bool(getattr(local, "db", None))
 	setup_module_map(include_all_apps=not (is_request or is_job or frappe.flags.in_migrate))
+	# reading the installed apps can connect; the caller's own `connect` would replace that connection
+	if not had_db and getattr(local, "db", None):
+		local.db.close()
+		local.db = None
 
 	local.initialised = True
 
