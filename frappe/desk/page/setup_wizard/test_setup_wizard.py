@@ -74,6 +74,8 @@ class TestSetupWizardUrl(UnitTestCase):
 class TestCompleteAppSetup(IntegrationTestCase):
 	def test_setup_jobs_are_not_released_by_intermediate_commits(self):
 		queue = MagicMock(count=0)
+		# the site's queued job count, read when a cell sets max_queued_jobs_per_site
+		queue.connection.pipeline.return_value.execute.return_value = [0, 0]
 		enqueue_counts_during_setup = []
 
 		def setup_task(_args):
