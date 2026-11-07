@@ -13,6 +13,7 @@ from frappe.utils.safe_exec import (
 	get_safe_globals,
 	safe_exec,
 )
+from frappe.utils.script_cpu_limit import ServerScriptCPULimitExceeded
 
 
 class TestSafeExec(IntegrationTestCase):
@@ -20,6 +21,14 @@ class TestSafeExec(IntegrationTestCase):
 	def setUpClass(cls) -> None:
 		cls.enterClassContext(cls.enable_safe_exec())
 		return super().setUpClass()
+
+	def test_a_script_stops_at_its_cpu_limit(self):
+		with patch.dict(frappe.conf, {"server_script_cpu_limit": 0.2}):
+			with self.assertRaises(ServerScriptCPULimitExceeded):
+				safe_exec("while True:\n\tpass")
+			with self.assertRaises(ServerScriptCPULimitExceeded):
+				safe_exec("while True:\n\ttry:\n\t\tpass\n\texcept:\n\t\tpass")
+			self.assertEqual(safe_exec("total = sum(range(10))")[0]["total"], 45)
 
 	def test_import_fails(self):
 		self.assertRaises(ImportError, safe_exec, "import os")

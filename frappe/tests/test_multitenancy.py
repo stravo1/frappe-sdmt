@@ -19,6 +19,7 @@ from frappe.database.postgres.database import modify_query
 from frappe.database.postgres.shared_ddl_guard import GUARD_SETTING, get_guard_mode
 from frappe.database.postgres.site_roles import uses_site_role
 from frappe.database.postgres.tenancy import TENANT_SETTING, get_site_schema
+from frappe.rate_limiter import RateLimiter
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, now_datetime
 from frappe.utils.safe_exec import safe_exec
@@ -451,3 +452,9 @@ class TestCellTableColumnsCache(IntegrationTestCase):
 
 		frappe.db.clear_table_columns_cache("tabToDo")
 		self.assertIsNone(frappe.client_cache.get_value(cell_key, shared=True))
+
+
+@skipUnless(is_multitenant(), "needs a cell site")
+class TestCellLimits(IntegrationTestCase):
+	def test_each_site_has_its_own_request_budget(self):
+		self.assertTrue(RateLimiter(1, 60).key.decode().startswith(f"{frappe.local.site}|"))

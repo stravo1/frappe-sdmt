@@ -308,6 +308,9 @@ class Cell:
 			"max_queued_jobs_per_site": 200,
 			# a statement of one site that runs longer is cancelled, so it cannot hold the cell
 			"site_statement_timeout": 120,
+			# each site's budget of request time: 60 seconds in each minute, then 429 until the next one
+			"rate_limit": {"limit": 60, "window": 60},
+			"server_script_cpu_limit": 10,
 		}
 		config |= {key: value for key, value in db_settings.items() if value}
 

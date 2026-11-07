@@ -35,6 +35,7 @@ from frappe.utils.caching import site_cache
 from frappe.utils.inplacevar import protected_inplacevar
 from frappe.utils.number_format import NumberFormat
 from frappe.utils.response import json_handler
+from frappe.utils.script_cpu_limit import script_cpu_limit
 from frappe.website.utils import get_next_link, get_toc
 from frappe.www.printview import get_visible_columns
 
@@ -137,9 +138,10 @@ def safe_exec(
 	if script_filename:
 		filename += f": {frappe.scrub(script_filename)}"
 
-	with safe_exec_flags():
+	code = _compile_code(script, filename=filename)
+	with safe_exec_flags(), script_cpu_limit(code):
 		# execute script compiled by RestrictedPython
-		exec(_compile_code(script, filename=filename), exec_globals, _locals)
+		exec(code, exec_globals, _locals)
 
 	return exec_globals, _locals
 
