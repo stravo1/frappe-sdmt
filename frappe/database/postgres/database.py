@@ -150,6 +150,8 @@ PG_TRANSFORM_PATTERN = re.compile(
 CELL_COLUMNS = frozenset((TENANT_COLUMN, CUSTOM_COLUMN))
 # the key that clear_global_cache deletes, so `clear_cache` reaches a cell site's table list
 SITE_TABLES_KEY = "db_tables"
+# a site's row count stops here, so the estimate of a large table stays cheap
+SITE_ROW_COUNT_LIMIT = 1_000_000
 # a cell site's table list has the tables of its DocType rows, so a new or deleted row changes it without DDL
 DOCTYPE_ROW_CHANGE_PATTERN = re.compile(
 	r'^\s*(?:insert\s+into|delete\s+from)\s+["`]tabDocType["`]', re.IGNORECASE
@@ -1156,11 +1158,20 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 	def _estimate_count(self, table: str) -> int:
 		from frappe.utils.data import cint
 
+		schema = self.get_table_schema(table)
+		if is_multitenant() and schema == self.db_schema:
+			# reltuples of a shared table counts every site's rows; row-level security counts the site's own
+			return self.sql(
+				sql.SQL("SELECT count(*) FROM (SELECT 1 FROM {} LIMIT {}) AS site_rows")
+				.format(sql.Identifier(table), sql.Literal(SITE_ROW_COUNT_LIMIT))
+				.as_string()
+			)[0][0]
+
 		# Scope to current schema to avoid cross-site estimates.
 		# reltuples is -1 until the table has been vacuumed or analyzed.
 		count = self.sql(
 			"select c.reltuples from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relname = %s and n.nspname = %s and c.relkind = 'r'",
-			(table, self.get_table_schema(table)),
+			(table, schema),
 		)
 		return max(cint(count[0][0]), 0) if count else 0
 

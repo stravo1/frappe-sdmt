@@ -10,6 +10,7 @@ import orjson
 from werkzeug.exceptions import HTTPException, NotFound
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.middleware.shared_data import SharedDataMiddleware
+from werkzeug.serving import WSGIRequestHandler
 from werkzeug.wrappers import Request, Response  # nosemgrep: frappe-monkey-patching-not-allowed
 from werkzeug.wsgi import ClosingIterator
 
@@ -665,7 +666,15 @@ def serve(
 		use_debugger=False,
 		use_evalex=False,
 		threaded=not no_threading,
+		request_handler=SiteRequestHandler,
 	)
+
+
+class SiteRequestHandler(WSGIRequestHandler):
+	"""Access log lines name the site: the sites of a bench share the server."""
+
+	def log_request(self, code="-", size="-"):
+		self.log("info", '%s "%s" %s %s', self.headers.get("Host"), self.requestline, code, size)
 
 
 def application_with_statics():

@@ -456,5 +456,9 @@ class TestCellTableColumnsCache(IntegrationTestCase):
 
 @skipUnless(is_multitenant(), "needs a cell site")
 class TestCellLimits(IntegrationTestCase):
+	def test_the_row_estimate_counts_only_the_site_rows(self):
+		frappe.cache.delete_value("estimate_count::tabToDo")
+		self.assertEqual(frappe.db.estimate_count("ToDo"), frappe.db.count("ToDo"))
+
 	def test_each_site_has_its_own_request_budget(self):
 		self.assertTrue(RateLimiter(1, 60).key.decode().startswith(f"{frappe.local.site}|"))

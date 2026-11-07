@@ -22,6 +22,7 @@ from frappe.database import get_db
 from frappe.database.postgres.site_registry import (
 	DOMAINS_TABLE,
 	MIGRATIONS_TABLE,
+	SITE_NAME_FUNCTION,
 	SITES_TABLE,
 	finish_migration,
 	get_migrated_sites,
@@ -285,6 +286,11 @@ class TestSiteRoles(IntegrationTestCase):
 		self.addCleanup(frappe.delete_doc, "DocType", doctype.name, force=True)
 		with allow_shared_ddl():
 			frappe.db.sql(sql.SQL("COMMENT ON TABLE {} IS NULL").format(table).as_string())
+
+	def test_site_name_names_the_site_of_a_tenant(self):
+		with allow_shared_ddl():
+			site = frappe.db.sql(f"SELECT {SITE_NAME_FUNCTION}(%s)", (frappe.conf.tenant,))[0][0]
+		self.assertEqual(site, frappe.local.site)
 
 	def test_a_site_session_has_the_cell_statement_timeout(self):
 		role = frappe.conf.db_user

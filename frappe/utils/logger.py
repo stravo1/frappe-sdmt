@@ -13,9 +13,27 @@ default_log_level = logging.WARNING if frappe._dev_server else logging.ERROR
 stream_logging = os.environ.get("FRAPPE_STREAM_LOGGING")
 
 
+def install_site_log_records():
+	"""Every log record of the process gets `site`, the current site or "-", so a format can name it."""
+	make_record = logging.getLogRecordFactory()
+	if getattr(make_record, "adds_site", False):
+		return
+
+	def make_site_record(*args, **kwargs) -> logging.LogRecord:
+		record = make_record(*args, **kwargs)
+		record.site = getattr(frappe.local, "site", None) or "-"
+		return record
+
+	make_site_record.adds_site = True
+	logging.setLogRecordFactory(make_site_record)
+
+
+install_site_log_records()
+
+
 def create_handler(module, site=None, max_size=100_000, file_count=20, stream_only=False):
 	"""Create and return a Frappe-specific logging handler."""
-	formatter = logging.Formatter(f"%(asctime)s %(levelname)s {module} %(message)s")
+	formatter = logging.Formatter(f"%(asctime)s %(levelname)s {module} %(site)s %(message)s")
 
 	if stream_only:
 		handler = logging.StreamHandler()

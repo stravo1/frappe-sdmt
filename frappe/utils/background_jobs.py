@@ -31,6 +31,7 @@ from frappe.utils import CallbackManager, cint, get_bench_id, get_sites
 from frappe.utils.caching import site_cache
 from frappe.utils.commands import log
 from frappe.utils.data import sbool
+from frappe.utils.logger import install_site_log_records
 from frappe.utils.redis_queue import RedisQueue
 
 # TTL to keep RQ job logs in redis for.
@@ -453,12 +454,13 @@ def start_worker(
 	if quiet:
 		logging_level = "WARNING"
 
+	install_site_log_records()
 	worker = FrappeBaseWorker(queues, connection=redis_connection)
 	worker.work(
 		logging_level=logging_level,
 		burst=burst,
 		date_format="%Y-%m-%d %H:%M:%S",
-		log_format="%(asctime)s,%(msecs)03d %(message)s",
+		log_format="%(asctime)s,%(msecs)03d %(site)s %(message)s",
 		dequeue_strategy=strategy,
 		with_scheduler=False,
 	)

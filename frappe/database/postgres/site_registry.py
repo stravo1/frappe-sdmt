@@ -7,6 +7,7 @@ from frappe.database.postgres.site_roles import CELL_SCHEMA
 SITES_TABLE = f"{CELL_SCHEMA}.sites"
 DOMAINS_TABLE = f"{CELL_SCHEMA}.domains"
 MIGRATIONS_TABLE = f"{CELL_SCHEMA}.migrations"
+SITE_NAME_FUNCTION = f"{CELL_SCHEMA}.site_name"
 
 
 def ensure_site_registry():
@@ -28,6 +29,13 @@ def ensure_site_registry():
 		site text NOT NULL REFERENCES {SITES_TABLE} ON DELETE CASCADE)"""
 	)
 	frappe.db.sql(f"REVOKE ALL ON {SITES_TABLE}, {DOMAINS_TABLE} FROM PUBLIC")
+	# names the site of any row: SELECT frappe_cell.site_name(tenant), * FROM "tabError Log"
+	frappe.db.sql(
+		f"""CREATE OR REPLACE FUNCTION {SITE_NAME_FUNCTION}(site_tenant text) RETURNS text
+		LANGUAGE sql STABLE SET search_path = pg_catalog
+		AS $$ SELECT name FROM {SITES_TABLE} WHERE tenant = site_tenant $$"""
+	)
+	frappe.db.sql(f"REVOKE ALL ON FUNCTION {SITE_NAME_FUNCTION}(text) FROM PUBLIC")
 
 
 def register_site(site: str, tenant: str):
