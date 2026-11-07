@@ -1251,6 +1251,23 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		finally:
 			cursor.close()
 
+	def copy_to_file(self, statement: sql.Composable, path: str):
+		"""Write the output of a `COPY ... TO STDOUT` to a file, in the current transaction."""
+		if not self._conn:
+			self.connect()
+		with self._conn.cursor() as cursor, cursor.copy(statement) as copy, open(path, "wb") as file:
+			for data in copy:
+				file.write(data)
+
+	def copy_from_file(self, statement: sql.Composable, path: str):
+		"""Send a file to a `COPY ... FROM STDIN`, in the current transaction. The caller commits."""
+		if not self._conn:
+			self.connect()
+		with self._conn.cursor() as cursor, cursor.copy(statement) as copy, open(path, "rb") as file:
+			while data := file.read(1 << 20):
+				copy.write(data)
+		self.transaction_writes += 1
+
 	def _get_integer_positions(self, table_name: str, fields: list[str]) -> set[int]:
 		"""Positions of `fields` that are integer columns, where COPY needs 1.0 sent as 1."""
 		integer_columns = self.sql(

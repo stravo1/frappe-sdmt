@@ -257,6 +257,59 @@ def resume_site(context: CliCtxObj):
 	set_sites_suspended(context, False)
 
 
+@click.command("export-cell-site")
+@click.argument("folder")
+@click.option("--db-root-username", required=True, help="Postgres superuser, for pg_dump")
+@click.option("--db-root-password", default="", help="Password of the Postgres superuser")
+@pass_context
+def export_cell_site(context: CliCtxObj, folder, db_root_username, db_root_password):
+	"Write a cell site's rows, site schema and files into a folder, for import-cell-site"
+	from frappe.cell_transfer import SiteArchive
+
+	site = get_site(context)
+	try:
+		frappe.init(site)
+		SiteArchive(os.path.abspath(folder)).export_site(db_root_username, db_root_password)
+		print(f"Exported {site} to {folder}")
+	finally:
+		frappe.destroy()
+
+
+@click.command("import-cell-site")
+@click.argument("folder")
+@click.option("--cell", required=True, help="Cell of this bench to add the site to")
+def import_cell_site(folder, cell):
+	"Make a site from an export-cell-site folder, in a cell of this bench"
+	from frappe.cell_transfer import import_new_site
+
+	import_new_site(os.path.abspath(folder), cell, os.path.abspath("."))
+	print(f"Imported {folder} into {cell}")
+
+
+@click.command("move-cell-site")
+@click.argument("cell")
+@click.option("--db-root-username", required=True, help="Postgres superuser, for pg_dump")
+@click.option("--db-root-password", default="", help="Password of the Postgres superuser")
+@pass_context
+def move_cell_site(context: CliCtxObj, cell, db_root_username, db_root_password):
+	"Move a cell site to another cell of this bench. The site is suspended while it moves"
+	from frappe.cell_transfer import move_site
+
+	site = get_site(context)
+	try:
+		frappe.init(site)
+		move_site(cell, db_root_username, db_root_password)
+		print(f"Moved {site} to {cell}")
+	finally:
+		frappe.destroy()
+	frappe.init(site)
+	try:
+		frappe.connect()
+		frappe.clear_cache()
+	finally:
+		frappe.destroy()
+
+
 @click.command("add-domain")
 @click.argument("domain")
 @pass_context
@@ -1946,6 +1999,9 @@ commands = [
 	share_cell_meta,
 	migrate_cell,
 	upgrade_cell_roles,
+	export_cell_site,
+	import_cell_site,
+	move_cell_site,
 	suspend_site,
 	resume_site,
 	add_domain,
