@@ -435,3 +435,19 @@ class TestCellSiteConfig(IntegrationTestCase):
 					self.get_config(common, {"encryption_key": "own"}, cell)
 
 		self.assertEqual(self.get_config({}, {"encryption_key": "own"}).encryption_key, "own")
+
+
+@skipUnless(is_multitenant(), "needs a cell site")
+class TestCellTableColumnsCache(IntegrationTestCase):
+	def test_a_shared_table_has_one_column_list_for_the_cell(self):
+		frappe.db.clear_table_columns_cache("tabToDo")
+		columns = frappe.db.get_db_table_columns("tabToDo")
+
+		self.assertIn("description", columns)
+		self.assertNotIn("tenant", columns)
+		cell_key = frappe.db.get_cell_table_columns_key("tabToDo")
+		self.assertEqual(frappe.client_cache.get_value(cell_key, shared=True), columns)
+		self.assertIsNone(frappe.client_cache.get_value("table_columns::tabToDo"))
+
+		frappe.db.clear_table_columns_cache("tabToDo")
+		self.assertIsNone(frappe.client_cache.get_value(cell_key, shared=True))

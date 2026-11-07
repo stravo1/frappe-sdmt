@@ -143,6 +143,7 @@ def clear_doctype_cache(doctype=None):
 
 
 def _clear_doctype_cache_from_redis(doctype: str | None = None):
+	from frappe.cell import is_multitenant
 	from frappe.database.postgres.custom_values import clear_custom_value_fields_cache
 	from frappe.desk.notifications import delete_notification_count_for
 	from frappe.email.doctype.notification.notification import clear_notification_cache
@@ -194,6 +195,8 @@ def _clear_doctype_cache_from_redis(doctype: str | None = None):
 		to_del += doctype_cache_keys
 		for pattern in wildcard_keys:
 			to_del += frappe.cache.get_keys(pattern)
+		if is_multitenant():
+			frappe.db.clear_cell_table_columns_cache()
 		clear_meta_cache()
 
 	clear_notification_cache()

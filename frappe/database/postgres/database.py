@@ -676,21 +676,39 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			# stays set: a rollback to a savepoint keeps the DDL that ran before it
 			frappe.client_cache.delete_keys("db_tables*")
 			frappe.client_cache.delete_keys("table_columns::*")
+			self.clear_cell_table_columns_cache()
+
+	def get_cell_table_columns_key(self, table: str = "") -> str:
+		return f"{frappe.conf.cell}|table_columns::{table}"
+
+	def clear_table_columns_cache(self, table: str):
+		super().clear_table_columns_cache(table)
+		if is_multitenant():
+			frappe.client_cache.delete_value(self.get_cell_table_columns_key(table), shared=True)
+
+	def clear_cell_table_columns_cache(self):
+		if is_multitenant():
+			for key in frappe.cache.get_keys(self.get_cell_table_columns_key(), shared=True):
+				frappe.client_cache.delete_value(key.decode(), shared=True)
 
 	def get_db_table_columns(self, table) -> list[str]:
-		"""Returns list of column names from given table."""
-		key = f"table_columns::{table}"
+		"""Returns list of column names from given table. In a cell every site has the same columns in a
+		shared table, so their list is cached once for the cell. A site table never hides a shared one."""
+		key, cell_key = f"table_columns::{table}", is_multitenant() and self.get_cell_table_columns_key(table)
+		if cell_key and (columns := frappe.client_cache.get_value(cell_key, shared=True)) is not None:
+			return columns
 		if (columns := frappe.client_cache.get_value(key)) is not None:
 			return columns
 
 		information_schema = frappe.qb.Schema("information_schema")
+		schema = self.get_table_schema(table)
 
 		columns = (
 			frappe.qb.from_(information_schema.columns)
 			.select(information_schema.columns.column_name)
 			.where(
 				(information_schema.columns.table_name == table)
-				& (information_schema.columns.table_schema == self.get_table_schema(table))
+				& (information_schema.columns.table_schema == schema)
 			)
 			.run(pluck=True)
 		)
@@ -698,7 +716,10 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			# the cell owns the tenant column; documents and queries never set or read it
 			columns = [column for column in columns if column not in CELL_COLUMNS]
 
-		frappe.client_cache.set_value(key, columns)
+		if cell_key and columns and schema == self.db_schema:
+			frappe.client_cache.set_value(cell_key, columns, shared=True)
+		else:
+			frappe.client_cache.set_value(key, columns)
 
 		return columns
 

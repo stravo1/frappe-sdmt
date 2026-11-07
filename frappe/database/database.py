@@ -1491,6 +1491,9 @@ class Database:
 
 		return columns
 
+	def clear_table_columns_cache(self, table: str):
+		frappe.client_cache.delete_value(f"table_columns::{table}")
+
 	def get_table_columns(self, doctype):
 		"""Return list of column names from given doctype."""
 		columns = self.get_db_table_columns("tab" + doctype)
