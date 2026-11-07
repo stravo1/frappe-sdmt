@@ -225,6 +225,8 @@ def init_request(request):
 
 	frappe.local.is_ajax = request.headers.get("X-Requested-With") == "XMLHttpRequest"
 
+	# before the connection: a refused request costs the database nothing
+	frappe.rate_limiter.apply()
 	frappe.connect(set_admin_as_user=False)
 	if is_multitenant():
 		frappe.db.connect()
