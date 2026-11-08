@@ -26,6 +26,22 @@ class TestRateLimiter(IntegrationTestCase):
 		second.take()
 		second.release()
 
+	def test_a_request_that_raises_out_of_the_app_gives_its_slot_back(self):
+		from frappe.app import after_response_wrapper
+
+		def failing_app(environ, start_response):
+			frappe.local.site_request_slot = SiteRequestSlot(1)
+			frappe.local.site_request_slot.take()
+			raise RuntimeError("the error page needed the database too")
+
+		self.addCleanup(lambda: hasattr(frappe.local, "site_request_slot") and delattr(frappe.local, "site_request_slot"))
+		with patch("frappe.app.frappe.destroy"), self.assertRaises(RuntimeError):
+			after_response_wrapper(failing_app)({}, None)
+
+		slot = SiteRequestSlot(1)
+		slot.take()
+		slot.release()
+
 	def test_apply_with_limit(self):
 		frappe.conf.rate_limit = {"window": 86400, "limit": 1}
 		frappe.rate_limiter.apply()

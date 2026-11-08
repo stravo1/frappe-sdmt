@@ -98,8 +98,16 @@ def after_response_wrapper(app):
 
 	@functools.wraps(app)
 	def application(environ, start_response):
+		try:
+			response = app(environ, start_response)
+		except BaseException:
+			# a request that fails past handle_exception, as when its error page needs the database too,
+			# must still give back its concurrent request slot
+			run_after_response_callbacks()
+			frappe.destroy()
+			raise
 		return ClosingIterator(
-			app(environ, start_response),
+			response,
 			(
 				run_after_response_callbacks,
 				frappe.destroy,
