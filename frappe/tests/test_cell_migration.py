@@ -1,11 +1,13 @@
 import os
 import tempfile
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import frappe
+from frappe.cell import Cell
 from frappe.cell_migration import get_schema_sites, get_worker_pool
 from frappe.model.sync import sync_for
 from frappe.tests import IntegrationTestCase
+from frappe.utils.doctor import get_sites_with_pending_jobs
 
 
 class TestCellMigration(IntegrationTestCase):
@@ -43,3 +45,25 @@ class TestCellMigration(IntegrationTestCase):
 		)
 		sync_site_rows.assert_not_called()
 		import_icons.assert_not_called()
+
+	def test_one_look_at_the_queues_finds_each_given_site_with_a_job(self):
+		queue = MagicMock()
+		queue.get_job_ids.return_value = ["a.localhost||1", "c.localhost||2"]
+		queue.started_job_registry.get_job_ids.return_value = ["b.localhost||3", "a.localhost.au||4"]
+		with (
+			patch("frappe.utils.doctor.get_queue_list", return_value=["default", "long"]),
+			patch("frappe.utils.doctor.get_queue", return_value=queue),
+		):
+			pending = get_sites_with_pending_jobs({"a.localhost", "b.localhost", "d.localhost"})
+		self.assertEqual(pending, {"a.localhost", "b.localhost"})
+
+	def test_a_cell_cache_clear_deletes_the_keys_of_its_sites_and_cell_only(self):
+		keys = {b"x.localhost|pilot-test": True, b"cellx|pilot-test": True, b"other.localhost|pilot-test": False}
+		for key in keys:
+			frappe.cache.set(key, 1)
+		try:
+			with patch.object(Cell, "get_site_tenants", return_value={"x.localhost": "t1"}):
+				Cell("cellx").clear_cache()
+			self.assertEqual({key: not frappe.cache.exists(key, shared=True) for key in keys}, keys)
+		finally:
+			frappe.cache.delete(*keys)

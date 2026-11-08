@@ -233,6 +233,51 @@ def share_cell_meta(cell, db_root_username, db_root_password):
 	)
 
 
+@click.command("ready-for-cell-migration")
+@click.argument("cell")
+def ready_for_cell_migration(cell):
+	"Exit with an error while a site of the cell has a queued or running background job"
+	import time
+
+	from frappe.cell import Cell
+	from frappe.utils.doctor import get_sites_with_pending_jobs
+
+	sites = set(Cell(cell, sites_path=os.path.abspath(".")).get_site_tenants())
+	pending = set()
+	if sites:
+		frappe.init(min(sites))
+		try:
+			# three looks, 1 second apart, as ready-for-migration: the scheduler can lag maintenance_mode
+			for _ in range(3):
+				pending |= get_sites_with_pending_jobs(sites)
+				time.sleep(1)
+		finally:
+			frappe.destroy()
+	if pending:
+		listed = ", ".join(sorted(pending)[:20])
+		print(f"NOT READY for migration: {len(pending)} sites of cell {cell} have background jobs: {listed}")
+		sys.exit(1)
+	print(f"READY for migration: no site of cell {cell} has a background job")
+
+
+@click.command("clear-cell-cache")
+@click.argument("cell")
+def clear_cell_cache(cell):
+	"Clear the cache of every site of a cell and the cell's shared cache, as after a restore of its database"
+	from frappe.cell import Cell
+
+	cell_object = Cell(cell, sites_path=os.path.abspath("."))
+	sites = cell_object.get_site_tenants()
+	deleted = 0
+	if sites:
+		frappe.init(min(sites))
+		try:
+			deleted = cell_object.clear_cache()
+		finally:
+			frappe.destroy()
+	print(f"Cleared {deleted} cache keys of cell {cell}")
+
+
 @click.command("migrate-cell")
 @click.argument("cell")
 @click.option("--workers", default=4, type=int, help="Sites that migrate at the same time")
@@ -2035,6 +2080,8 @@ commands = [
 	cell_router_map,
 	share_cell_meta,
 	migrate_cell,
+	ready_for_cell_migration,
+	clear_cell_cache,
 	upgrade_cell_roles,
 	export_cell_site,
 	import_cell_site,

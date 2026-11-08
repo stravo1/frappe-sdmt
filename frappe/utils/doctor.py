@@ -7,6 +7,18 @@ from frappe.utils.background_jobs import get_queue, get_queue_args, get_queue_li
 from frappe.utils.scheduler import is_scheduler_disabled, is_scheduler_inactive
 
 
+def get_sites_with_pending_jobs(sites: set[str]) -> set[str]:
+	"""The sites, of the given ones, that have a queued or running job, in one look at each queue. A job id
+	starts with its site and `||`."""
+	found = set()
+	for queue in get_queue_list():
+		q = get_queue(queue)
+		for job_id in (*q.get_job_ids(), *q.started_job_registry.get_job_ids()):
+			if (site := job_id.split("||", 1)[0]) in sites:
+				found.add(site)
+	return found
+
+
 def get_workers():
 	return Worker.all(connection=get_redis_conn())
 
