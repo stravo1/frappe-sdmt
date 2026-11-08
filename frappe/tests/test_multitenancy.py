@@ -517,3 +517,14 @@ class TestCellMetaCache(IntegrationTestCase):
 
 		with patch("frappe.get_installed_apps", return_value=[]):
 			self.assertIsNone(get_cached_meta("ToDo"))
+
+	def test_the_app_being_installed_gets_the_meta(self):
+		# install_app adds the app to the installed apps after it syncs the app
+		frappe.get_meta("ToDo")
+		self.start_request()
+
+		with (
+			patch("frappe.get_installed_apps", return_value=[]),
+			patch.dict(frappe.flags, {"in_install": "frappe"}),
+		):
+			self.assertIsNotNone(get_cached_meta("ToDo"))

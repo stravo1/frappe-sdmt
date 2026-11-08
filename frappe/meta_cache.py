@@ -42,10 +42,11 @@ class MetaCache:
 
 	def get_cell_meta(self) -> "Meta | None":
 		meta = frappe.cache.get_value(self.cell_key, shared=True)
-		if (
-			not meta
-			or frappe.local.module_app.get(frappe.scrub(meta.module)) not in frappe.get_installed_apps()
-		):
+		if not meta:
+			return None
+		# install_app adds the app to the installed apps only after it syncs the app
+		app = frappe.local.module_app.get(frappe.scrub(meta.module))
+		if app != frappe.flags.in_install and app not in frappe.get_installed_apps():
 			return None
 		if hasattr(meta, "is_large_table"):
 			meta.is_large_table = self.get_is_large_table(meta)
