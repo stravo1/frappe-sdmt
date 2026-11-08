@@ -207,8 +207,9 @@ def redis_cache(ttl: int | None = 3600, user: str | bool | None = None, shared: 
 			val = func(*args, **kwargs)
 			frappe.cache.hset(name, field, val, shared=shared)
 			if expiry := getattr(func, "ttl", 3600):
+				# one TTL for the hash, from its first field: HEXPIRE needs Redis 7.4
 				with suppress(redis.exceptions.ConnectionError):
-					frappe.cache.hexpire(frappe.cache.make_key(name, shared=shared), expiry, field)
+					frappe.cache.expire(frappe.cache.make_key(name, shared=shared), expiry, nx=True)
 			return val
 
 		return redis_cache_wrapper

@@ -1,6 +1,8 @@
 import time
 from unittest.mock import MagicMock, patch
 
+import redis
+
 import frappe
 from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.tests import IntegrationTestCase
@@ -141,6 +143,19 @@ class TestRedisCache(FrappeAPITestCase):
 			get_answer.clear_cache()
 		keys.assert_not_called()
 		self.assertFalse(frappe.cache.exists(f"{get_answer.__module__}.{get_answer.__qualname__}"))
+
+	def test_a_cache_miss_needs_no_hexpire(self):
+		@redis_cache(ttl=CACHE_TTL)
+		def get_answer() -> int:
+			return 42
+
+		get_answer.clear_cache()
+		unknown_command = redis.exceptions.ResponseError("unknown command 'HEXPIRE'")
+		with patch.object(frappe.cache, "hexpire", side_effect=unknown_command):
+			self.assertEqual(get_answer(), 42)
+		hash_name = frappe.cache.make_key(f"{get_answer.__module__}.{get_answer.__qualname__}")
+		self.assertTrue(0 < frappe.cache.ttl(hash_name) <= CACHE_TTL)
+		get_answer.clear_cache()
 
 	def test_redis_cache_without_params(self):
 		function_call_count = 0
