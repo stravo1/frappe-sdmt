@@ -85,7 +85,7 @@ class DbManager:
 		# there instead of reaching the operator's terminal. Both branches
 		# leave the file's bytes on stdout for the next stage.
 		pv = which("pv")
-		if pv and sys.stderr.isatty() and not verbose:
+		if pv and sys.stderr.isatty() and has_terminal() and not verbose:
 			command.extend([pv, "-s", str(os.path.getsize(source)), source, "2>/dev/tty", "|"])
 		else:
 			command.extend(["cat", source, "|"])
@@ -123,3 +123,12 @@ class DbManager:
 
 		execute_in_shell(" ".join(command), check_exit_code=True, verbose=verbose)
 		frappe.cache.delete_keys("")  # Delete all keys associated with this site.
+
+
+def has_terminal() -> bool:
+	"""True when this process can open its controlling terminal, which a process in a new session has not."""
+	try:
+		with open("/dev/tty", "w"):
+			return True
+	except OSError:
+		return False
