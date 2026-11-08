@@ -52,7 +52,7 @@ class MetaCache:
 		return meta
 
 	def set_meta(self, meta: "Meta"):
-		if has_shared_meta() and not meta.custom and self.doctype not in reload_site_meta_doctypes():
+		if has_shared_meta() and not meta.get("custom") and self.doctype not in reload_site_meta_doctypes():
 			frappe.cache.set_value(self.cell_key, meta, shared=True)
 			if hasattr(meta, "is_large_table"):
 				frappe.cache.hset(LARGE_TABLES_KEY, self.doctype, meta.is_large_table)
@@ -102,6 +102,9 @@ def load_site_meta_doctypes() -> set[str]:
 	doctypes = set()
 	for table, column, condition in SITE_META_SOURCES:
 		if not frappe.db.table_exists(table):
+			continue
+		# a new cell's core tables come from the bootstrap SQL, which has no `custom` column yet
+		if condition and not frappe.db.has_column(table, condition[0]):
 			continue
 		query = frappe.qb.from_(table).select(column).distinct()
 		if condition:
