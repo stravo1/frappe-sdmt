@@ -70,6 +70,14 @@ def _new_site(
 		sys.exit(1)
 
 	frappe.init(site)
+	if not cell and (site_cell := frappe.conf.get("cell")):
+		# install_db would drop and make again db_name: the cell's database, with every site of the cell
+		frappe.throw(
+			_("Site {0} is in cell {1}, and reinstall or restore would drop the database of the cell").format(
+				site, site_cell
+			),
+			title=_("Cell Site"),
+		)
 
 	if not db_name:
 		db_name = f"_{frappe.generate_hash(length=16)}"

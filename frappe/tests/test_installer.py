@@ -142,3 +142,23 @@ class TestAddModuleDefs(IntegrationTestCase):
 		self.assertCountEqual(
 			frappe.get_all("Module Def", {"app_name": "frappe", "custom": 0}, pluck="name"), modules
 		)
+
+
+class TestCellSiteInstall(IntegrationTestCase):
+	def test_a_reinstall_or_restore_of_a_cell_site_is_refused_before_any_change(self):
+		if not frappe.conf.get("cell"):
+			self.skipTest("needs a cell site")
+		from frappe.installer import _new_site
+
+		# mocked, so a broken guard cannot drop the cell database
+		with (
+			patch("frappe.installer.install_db") as install_db,
+			patch("frappe.installer.install_cell_site") as install_cell_site,
+			patch("frappe.installer.make_site_dirs") as make_site_dirs,
+			self.assertRaises(frappe.ValidationError),
+		):
+			_new_site(frappe.conf.db_name, frappe.local.site, force=True)
+
+		install_db.assert_not_called()
+		install_cell_site.assert_not_called()
+		make_site_dirs.assert_not_called()
