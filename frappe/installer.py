@@ -19,6 +19,7 @@ import frappe
 from frappe import _
 from frappe.cell import (
 	allow_shared_ddl,
+	delete_cache_keys,
 	get_doctype_shared_meta_app,
 	is_multitenant,
 	owner_connection,
@@ -264,6 +265,7 @@ def drop_cell_site():
 		if role:
 			set_site_suspended(False)
 		raise
+	delete_cache_keys([frappe.local.site])
 
 
 def find_org(org_repo: str) -> tuple[str, str]:

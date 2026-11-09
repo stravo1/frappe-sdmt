@@ -443,6 +443,17 @@ class TestCellSiteConfig(IntegrationTestCase):
 
 
 class TestCellDrop(IntegrationTestCase):
+	def test_only_the_keys_of_the_given_prefixes_are_deleted(self):
+		from frappe.cell import delete_cache_keys
+
+		keys = [b"gone.example.com|session", b"gone.example.com|a::b", b"gone.example.com.other|x", b"kept|y"]
+		for key in keys:
+			frappe.cache.set(key, 1)
+		self.addCleanup(frappe.cache.delete, *keys)
+
+		self.assertEqual(delete_cache_keys(["gone.example.com"]), 2)
+		self.assertEqual([frappe.cache.exists(key, shared=True) for key in keys], [0, 0, 1, 1])
+
 	def test_a_cell_with_sites_is_not_dropped(self):
 		sites_path = tempfile.mkdtemp()
 		self.addCleanup(shutil.rmtree, sites_path)
@@ -459,10 +470,13 @@ class TestCellDrop(IntegrationTestCase):
 			Cell("cell9", sites_path).drop("postgres", "")
 		self.assertTrue(Cell("cell9", sites_path).exists)
 
-	def test_a_site_is_suspended_while_it_is_dropped_and_resumed_if_the_drop_fails(self):
+	def test_a_dropped_site_is_suspended_first_and_its_cache_keys_go_last(self):
 		from frappe.installer import drop_cell_site
 
-		for failure, expected in ((None, [True, "delete"]), (RuntimeError("busy"), [True, "delete", False])):
+		for failure, expected in (
+			(None, [True, "delete", "cache"]),
+			(RuntimeError("busy"), [True, "delete", False]),
+		):
 			steps = []
 
 			def delete(tenant, failure=failure):
@@ -476,6 +490,9 @@ class TestCellDrop(IntegrationTestCase):
 				patch("frappe.database.postgres.site_roles.uses_site_role", return_value=True),
 				patch("frappe.installer.set_site_suspended", side_effect=steps.append),
 				patch("frappe.installer.owner_connection", nullcontext),
+				patch(
+					"frappe.installer.delete_cache_keys", side_effect=lambda prefixes: steps.append("cache")
+				),
 				patch("frappe.database.postgres.tenancy.delete_tenant", side_effect=delete),
 				patch("frappe.database.postgres.site_registry.ensure_site_registry"),
 				patch("frappe.database.postgres.site_registry.unregister_site"),

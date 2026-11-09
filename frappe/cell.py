@@ -230,6 +230,16 @@ def validate_cell_site_config(config: dict, shared_config: dict):
 		)
 
 
+def delete_cache_keys(prefixes: list[str]) -> int:
+	"""Delete the cache keys that start with one of `prefixes` and "|", in one scan. A cell site's keys start
+	with its name, so a new site with the name of a dropped one would read the old keys."""
+	prefixes = {f"{prefix}|".encode() for prefix in prefixes}
+	keys = [key for key in frappe.cache.scan_iter(count=1000) if key.split(b"|", 1)[0] + b"|" in prefixes]
+	for start in range(0, len(keys), 1000):
+		frappe.cache.delete(*keys[start : start + 1000])
+	return len(keys)
+
+
 def assert_not_multitenant(action: str):
 	"""Stop a database-wide operation that would act on every site in the cell."""
 	if is_multitenant():
@@ -286,11 +296,7 @@ class Cell:
 	def clear_cache(self) -> int:
 		"""Delete the cache keys of each site of the cell and the cell's shared keys, in one scan, as after a
 		restore of the cell database. Return how many keys went."""
-		prefixes = {f"{site}|".encode() for site in self.get_site_tenants()} | {f"{self.name}|".encode()}
-		keys = [key for key in frappe.cache.scan_iter(count=1000) if key.split(b"|", 1)[0] + b"|" in prefixes]
-		for start in range(0, len(keys), 1000):
-			frappe.cache.delete(*keys[start : start + 1000])
-		return len(keys)
+		return delete_cache_keys([*self.get_site_tenants(), self.name])
 
 	def get_registry_connection(self) -> psycopg.Connection:
 		"""A plain owner connection, for request routing and the scheduler, which run before any site is set up."""
