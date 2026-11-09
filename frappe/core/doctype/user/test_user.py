@@ -851,6 +851,20 @@ class TestUser(IntegrationTestCase):
 
 			get_default_path()  # defaults will also trigger hooks logic
 
+	def test_default_path_is_the_desk_until_setup_is_complete(self):
+		from frappe.apps import get_default_path
+
+		builder = [{"name": "builder", "route": "/builder"}]
+		with (
+			test_user(roles=["System Manager"]) as user,
+			self.set_user(user.name),
+			patch("frappe.apps.get_apps", return_value=builder),
+		):
+			with patch("frappe.is_setup_complete", return_value=False):
+				self.assertEqual(get_default_path(), "/desk")
+			with patch("frappe.is_setup_complete", return_value=True):
+				self.assertEqual(get_default_path(), "/builder")
+
 	@IntegrationTestCase.change_settings("System Settings", reset_password_link_expiry_duration=1)
 	def test_reset_password_link_expiry(self):
 		new_password = "new_password"

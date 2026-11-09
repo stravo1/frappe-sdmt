@@ -105,6 +105,13 @@ def get_default_path():
 	if len(_apps) == 0:
 		return None
 
+	# the setup wizard runs in the desk
+	if (
+		not frappe.is_setup_complete()
+		and frappe.get_cached_value("User", frappe.session.user, "user_type") == "System User"
+	):
+		return "/desk"
+
 	if default_app := get_default_app():
 		return get_route(default_app)
 
