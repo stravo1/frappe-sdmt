@@ -4,8 +4,10 @@
 import datetime
 import gc
 import sqlite3
+import tempfile
 import weakref
 from math import ceil
+from pathlib import Path
 from random import choice
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -13,7 +15,7 @@ from zoneinfo import ZoneInfo
 import frappe
 from frappe.core.utils import find
 from frappe.custom.doctype.custom_field.custom_field import create_custom_field
-from frappe.database import get_db, savepoint
+from frappe.database import get_db, get_postgres_tool, savepoint
 from frappe.database.database import get_query_execution_timeout
 from frappe.database.utils import FallBackDateTimeStr, convert_backtick_identifiers
 from frappe.query_builder import Field
@@ -3402,3 +3404,24 @@ class TestBacktickIdentifierConversion(UnitTestCase):
 				self.assertTrue(body.startswith('"') and body.endswith('"'), body)
 				for run in body[1:-1].split('""'):  # every quote char must be in an escaped pair
 					self.assertNotIn('"', run, f"identifier closed early: {body}")
+
+
+class TestGetPostgresTool(UnitTestCase):
+	def test_the_newest_debian_version_comes_before_path(self):
+		# pg_wrapper on PATH ran pg_dump 16 against a Postgres 17 server, which pg_dump refuses
+		with tempfile.TemporaryDirectory() as root:
+			for version in ("9.6", "16", "17"):
+				(Path(root) / version / "bin").mkdir(parents=True)
+				(Path(root) / version / "bin" / "pg_dump").touch()
+			with (
+				patch("frappe.database.DEBIAN_POSTGRES_ROOT", Path(root)),
+				patch("frappe.database.which", return_value="/usr/bin/pg_dump"),
+			):
+				self.assertEqual(get_postgres_tool("pg_dump"), f"{root}/17/bin/pg_dump")
+
+	def test_path_without_debian_versions(self):
+		with (
+			patch("frappe.database.DEBIAN_POSTGRES_ROOT", Path("/nonexistent")),
+			patch("frappe.database.which", return_value="/opt/homebrew/bin/pg_dump"),
+		):
+			self.assertEqual(get_postgres_tool("pg_dump"), "/opt/homebrew/bin/pg_dump")

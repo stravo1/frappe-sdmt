@@ -9,6 +9,18 @@ from urllib.parse import quote
 
 from frappe.database.database import savepoint
 
+DEBIAN_POSTGRES_ROOT = Path("/usr/lib/postgresql")
+
+
+def get_postgres_tool(name: str) -> str | None:
+	"""The newest Debian version of a Postgres client comes before PATH: pg_wrapper on PATH can run an
+	older version, and an older pg_dump refuses a newer server."""
+	versions = sorted(
+		DEBIAN_POSTGRES_ROOT.glob(f"*/bin/{name}"),
+		key=lambda tool: tuple(int(part) for part in tool.parent.parent.name.split(".") if part.isdigit()),
+	)
+	return str(versions[-1]) if versions else which(name)
+
 
 def setup_database(force, verbose=None, mariadb_user_host_login_scope=None):
 	import frappe
@@ -173,9 +185,9 @@ def get_command(
 
 	else:
 		if dump:
-			bin, bin_name = which("pg_dump"), "pg_dump"
+			bin, bin_name = get_postgres_tool("pg_dump"), "pg_dump"
 		else:
-			bin, bin_name = which("psql"), "psql"
+			bin, bin_name = get_postgres_tool("psql"), "psql"
 
 		quoted_user = quote(user, safe="") if user else None
 		quoted_password = quote(password, safe="") if password else None

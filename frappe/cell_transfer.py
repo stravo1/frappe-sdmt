@@ -327,7 +327,7 @@ def get_column_list(columns: list[str]) -> sql.Composable:
 
 def run_postgres_tool(tool: str, config: dict, user: str, password: str, options: list[str], argument: str):
 	"""Run pg_dump or psql on the cell database, or raise with the tool's error."""
-	from frappe.database import get_command
+	from frappe.database import get_command, get_postgres_tool
 
 	connection = get_command(
 		socket=config.get("db_socket"),
@@ -337,7 +337,7 @@ def run_postgres_tool(tool: str, config: dict, user: str, password: str, options
 		db_name=config["db_name"],
 	)[1][0]
 	result = subprocess.run(
-		[shutil.which(tool), *options, f"--dbname={connection}", argument],
+		[get_postgres_tool(tool), *options, f"--dbname={connection}", argument],
 		capture_output=True,
 		text=True,
 		env=os.environ | {"PGPASSWORD": password},
