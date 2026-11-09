@@ -432,6 +432,8 @@ class CookieManager:
 		max_age=None,
 		deduplicate=False,
 	):
+		# the last call for a cookie wins: a session that ends and a login in the same request
+		self.to_delete = [name for name in self.to_delete if name != key]
 		request = getattr(frappe.local, "request", None)
 		if not secure and request is not None:
 			secure = request.scheme == "https"
@@ -441,6 +443,7 @@ class CookieManager:
 			and request is not None
 			and unquote(request.cookies.get(key, "")) == value
 		):
+			self.cookies.pop(key, None)
 			return
 
 		self.cookies[key] = {
@@ -456,6 +459,8 @@ class CookieManager:
 		if not isinstance(to_delete, list | tuple):
 			to_delete = [to_delete]
 
+		for key in to_delete:
+			self.cookies.pop(key, None)
 		self.to_delete.extend(to_delete)
 
 	def flush_cookies(self, response: Response):

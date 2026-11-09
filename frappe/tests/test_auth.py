@@ -101,6 +101,34 @@ class TestAuth(IntegrationTestCase):
 			cookies.set_cookie("sid", "test")
 			self.assertFalse(cookies.cookies["sid"]["secure"])
 
+	def test_the_last_call_for_a_cookie_wins(self):
+		"""A request with an unknown sid clears the cookies, and a login link then sets them again."""
+		from werkzeug.wrappers import Response
+
+		with patch.object(frappe.local, "request", None, create=True):
+			cookies = CookieManager()
+			cookies.delete_cookie(["sid", "user_id"])
+			cookies.set_cookie("sid", "new")
+			cookies.set_cookie("full_name", "Ann")
+			cookies.delete_cookie("full_name")
+			response = Response()
+			cookies.flush_cookies(response)
+
+		values = {
+			header.split("=", 1)[0]: header.split(";")[0].split("=", 1)[1]
+			for header in response.headers.getlist("Set-Cookie")
+		}
+		self.assertEqual(values, {"sid": "new", "user_id": "", "full_name": ""})
+
+	def test_a_cookie_the_browser_has_already_drops_a_value_set_before_in_the_request(self):
+		"""The guest start sets user_id to Guest, then a login sets it to the user the browser already has."""
+		request = Request(EnvironBuilder(headers={"Cookie": "user_id=ann%40example.com"}).get_environ())
+		with patch.object(frappe.local, "request", request, create=True):
+			cookies = CookieManager()
+			cookies.set_cookie("user_id", "Guest", deduplicate=True)
+			cookies.set_cookie("user_id", "ann@example.com", deduplicate=True)
+		self.assertNotIn("user_id", cookies.cookies)
+
 	def test_locked_account_response_matches_unknown_account(self):
 		self.addCleanup(frappe.form_dict.clear)
 		unknown = "unknown_auth@example.com"
