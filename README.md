@@ -18,6 +18,29 @@
     <a href="https://docs.frappe.io/framework">Documentation</a>
 </div>
 
+## How frappe-sdmt differs from Frappe
+
+frappe-sdmt (single-database multi-tenant Frappe) is a copy of Frappe `develop` at `b5d14bb` that can keep many sites in one Postgres database, called a **cell**. Each site is a tenant, so a new site costs rows, not a new database. Apps keep the same Frappe API, and `frappe.local.site` keeps its meaning. A site outside a cell works as in Frappe. The history starts from one squashed commit of upstream, so upstream changes come in by cherry-pick, not by merge.
+
+How a cell works:
+
+- **Isolation in the database:** shared tables have a `tenant` column with Postgres row-level security, and each site connects with its own Postgres role. A missed filter in Python code cannot return the rows of another site.
+- **Customization:** a site's custom DocTypes go in its own schema. Custom Fields on standard DocTypes go in a JSONB column, `_custom`, so one site's fields do not change what other sites see.
+- **Routing:** a registry in the cell finds the site of each request from its host, including the domains that a site adds.
+- **Shared meta:** the meta of a standard DocType is stored once for each app and cached once for each cell.
+- **Limits for each site:** statement timeout, request time, concurrent requests, queued jobs and Server Script CPU time, set in the cell config.
+- **Commands:** `new-cell`, `drop-cell`, `migrate-cell` (the shared schema once, then each site's patches; a stopped run resumes), `export-cell-site`, `import-cell-site`, `move-cell-site` and `clear-cell-cache`.
+
+Rules and limits:
+
+- Cells run on Postgres only.
+- All sites of a cell run the same app versions.
+- A cell site does not run in developer mode. Develop apps on a site outside a cell.
+- Apps must follow the app contract: for example, no module-level caches of site data, no DDL at runtime, and no schema-qualified SQL.
+- A Redis cache hash has one TTL, so frappe-sdmt runs on the Redis 7.0 of Ubuntu and Debian.
+
+[pilot-sdmt](https://github.com/stravo1/pilot-sdmt) manages the cells, and [builder-sdmt](https://github.com/stravo1/builder-sdmt) is Builder made ready for cells.
+
 ## Frappe Framework
 Full-stack web application framework that uses Python and MariaDB on the server side and a tightly integrated client side library. Built for ERPNext.
 
