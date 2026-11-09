@@ -239,6 +239,13 @@ def assert_not_multitenant(action: str):
 		)
 
 
+# the site roles of a cell; the owner is a member too, as the creator of the group role
+GROUP_MEMBERS_QUERY = """SELECT member.rolname FROM pg_auth_members
+	JOIN pg_roles member ON member.oid = pg_auth_members.member
+	JOIN pg_roles grp ON grp.oid = pg_auth_members.roleid
+	WHERE grp.rolname = %s AND member.rolname <> %s"""
+
+
 class Cell:
 	"""One Postgres database, with its credentials, that holds many sites."""
 
@@ -355,6 +362,33 @@ class Cell:
 
 		# written last: a failed run leaves no config, and setup_database drops a leftover database
 		self.save_config(config)
+
+	def drop(self, root_login: str, root_password: str):
+		"""Drop the database, the roles and the config of a cell with no sites. The config goes last, so a
+		failed run can run again."""
+		from frappe.cell_directory import get_cell_directory
+		from frappe.database.postgres.setup_db import _drop_database, _get_server_version, get_root_connection
+		from frappe.database.postgres.site_roles import get_group_role
+
+		if sites := self.get_site_tenants():
+			raise frappe.ValidationError(f"Cell {self.name} still has sites: {', '.join(sorted(sites))}")
+		config = self.get_config()
+		owner, group = config["db_user"], get_group_role(config["db_user"])
+		frappe.init("", sites_path=self.sites_path)
+		frappe.local.conf.update(config)
+		frappe.flags.root_login, frappe.flags.root_password = root_login, root_password
+		try:
+			self.clear_cache()
+			root_db = get_root_connection()
+			_drop_database(root_db, config["db_name"], _get_server_version(root_db))
+			site_roles = root_db.sql(GROUP_MEMBERS_QUERY, (group, owner), pluck=True)
+			for role in [*site_roles, group, owner]:
+				root_db.execute_query(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+		finally:
+			frappe.destroy()
+		os.remove(self.config_path)
+		if directory := get_cell_directory(self.sites_path):
+			directory.sync()
 
 	def save_config(self, config: dict):
 		os.makedirs(os.path.dirname(self.config_path), exist_ok=True)

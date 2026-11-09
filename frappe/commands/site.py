@@ -185,6 +185,18 @@ def new_cell(
 	click.secho(f"Cell {cell} created. Add sites with: bench new-site <site> --cell {cell}", fg="green")
 
 
+@click.command("drop-cell")
+@click.argument("cell")
+@click.option("--db-root-username", required=True, help="Postgres superuser that drops the database")
+@click.option("--db-root-password", default="", help="Password of the Postgres superuser")
+def drop_cell(cell, db_root_username, db_root_password):
+	"Drop a cell with no sites: its Postgres database, its roles and its config"
+	from frappe.cell import Cell
+
+	Cell(cell, sites_path=".").drop(db_root_username, db_root_password)
+	click.secho(f"Cell {cell} dropped.", fg="green")
+
+
 @click.command("new-cell-directory")
 @click.option("--db-name", required=True, help="Name of the new Postgres database, also its owner role")
 @click.option("--db-password", required=True, help="Password for the owner role")
@@ -2075,6 +2087,7 @@ def sync_desktop_icons(context: CliCtxObj):
 
 commands = [
 	new_cell,
+	drop_cell,
 	new_cell_directory,
 	sync_cell_directory,
 	cell_router_map,

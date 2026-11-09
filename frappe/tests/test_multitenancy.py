@@ -441,6 +441,24 @@ class TestCellSiteConfig(IntegrationTestCase):
 		self.assertEqual(self.get_config({}, {"encryption_key": "own"}).encryption_key, "own")
 
 
+class TestCellDrop(IntegrationTestCase):
+	def test_a_cell_with_sites_is_not_dropped(self):
+		sites_path = tempfile.mkdtemp()
+		self.addCleanup(shutil.rmtree, sites_path)
+		files = {
+			"cells/cell9.json": {"db_type": "postgres", "db_name": "sdmt_cell9", "db_user": "sdmt_cell9"},
+			"cell9-a/site_config.json": {"cell": "cell9", "tenant": "t9"},
+		}
+		for name, values in files.items():
+			os.makedirs(os.path.dirname(os.path.join(sites_path, name)), exist_ok=True)
+			with open(os.path.join(sites_path, name), "w") as config_file:
+				json.dump(values, config_file)
+
+		with self.assertRaisesRegex(frappe.ValidationError, "still has sites: cell9-a"):
+			Cell("cell9", sites_path).drop("postgres", "")
+		self.assertTrue(Cell("cell9", sites_path).exists)
+
+
 @skipUnless(is_multitenant(), "needs a cell site")
 class TestCellTableColumnsCache(IntegrationTestCase):
 	def test_a_shared_table_has_one_column_list_for_the_cell(self):
