@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import tempfile
+from contextlib import nullcontext
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -457,6 +458,35 @@ class TestCellDrop(IntegrationTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "still has sites: cell9-a"):
 			Cell("cell9", sites_path).drop("postgres", "")
 		self.assertTrue(Cell("cell9", sites_path).exists)
+
+	def test_a_site_is_suspended_while_it_is_dropped_and_resumed_if_the_drop_fails(self):
+		from frappe.installer import drop_cell_site
+
+		for failure, expected in ((None, [True, "delete"]), (RuntimeError("busy"), [True, "delete", False])):
+			steps = []
+
+			def delete(tenant, failure=failure):
+				steps.append("delete")
+				if failure:
+					raise failure
+
+			with (
+				self.subTest(failure=failure),
+				patch.dict(frappe.conf, {"tenant": "t9", "db_user": "sdmt_cell9_t9"}),
+				patch("frappe.database.postgres.site_roles.uses_site_role", return_value=True),
+				patch("frappe.installer.set_site_suspended", side_effect=steps.append),
+				patch("frappe.installer.owner_connection", nullcontext),
+				patch("frappe.database.postgres.tenancy.delete_tenant", side_effect=delete),
+				patch("frappe.database.postgres.site_registry.ensure_site_registry"),
+				patch("frappe.database.postgres.site_registry.unregister_site"),
+				patch("frappe.database.postgres.site_roles.drop_site_role"),
+			):
+				if failure:
+					with self.assertRaises(RuntimeError):
+						drop_cell_site()
+				else:
+					drop_cell_site()
+			self.assertEqual(steps, expected)
 
 
 @skipUnless(is_multitenant(), "needs a cell site")

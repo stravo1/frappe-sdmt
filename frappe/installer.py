@@ -17,7 +17,13 @@ from semantic_version import Version
 
 import frappe
 from frappe import _
-from frappe.cell import allow_shared_ddl, get_doctype_shared_meta_app, is_multitenant, owner_connection
+from frappe.cell import (
+	allow_shared_ddl,
+	get_doctype_shared_meta_app,
+	is_multitenant,
+	owner_connection,
+	set_site_suspended,
+)
 from frappe.defaults import _clear_cache
 from frappe.utils import cint, comma_and, is_git_url
 from frappe.utils.dashboard import sync_dashboards
@@ -238,18 +244,26 @@ def install_cell_site(cell: str, admin_password=None):
 
 
 def drop_cell_site():
-	"""Delete the current site's rows, site schema and login role from its cell."""
+	"""Delete the current site's rows, site schema and login role from its cell. The site is suspended
+	first, because a write of its own jobs during the deletes fails them. A failure resumes it."""
 	from frappe.database.postgres.site_registry import ensure_site_registry, unregister_site
 	from frappe.database.postgres.site_roles import drop_site_role, uses_site_role
 	from frappe.database.postgres.tenancy import delete_tenant
 
 	role = frappe.conf.db_user if uses_site_role() else None
-	with owner_connection():
-		delete_tenant(frappe.conf.tenant)
-		ensure_site_registry()
-		unregister_site(frappe.conf.tenant)
+	if role:
+		set_site_suspended(True)
+	try:
+		with owner_connection():
+			delete_tenant(frappe.conf.tenant)
+			ensure_site_registry()
+			unregister_site(frappe.conf.tenant)
+			if role:
+				drop_site_role(role)
+	except Exception:
 		if role:
-			drop_site_role(role)
+			set_site_suspended(False)
+		raise
 
 
 def find_org(org_repo: str) -> tuple[str, str]:
