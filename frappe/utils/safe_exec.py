@@ -479,6 +479,8 @@ def _get_ssrf_guarded_adapter_class():
 			if kwargs.get("proxies"):
 				raise BlockedRequest("Proxied requests are not permitted")
 			validate_request_url(request.url)
+			if kwargs.get("timeout") is None:
+				kwargs["timeout"] = SAFE_REQUEST_TIMEOUT
 			return super().send(request, **kwargs)
 
 	return SSRFGuardedAdapter
@@ -492,6 +494,16 @@ def get_safe_request_session():
 	# Env-configured proxies would send the request somewhere the guard can't see.
 	session.trust_env = False
 	return session
+
+
+class SafeFrappeClient(FrappeClient):
+	"""The sandbox's FrappeClient: every request, the login too, goes through the SSRF guard."""
+
+	def __init__(self, url, username=None, password=None, *args, **kwargs):
+		super().__init__(url, None, None, *args, **kwargs)
+		self.session = get_safe_request_session()
+		if username and password:
+			self._login(username, password)
 
 
 def make_safe_request(method: str, url: str, **kwargs):
@@ -681,7 +693,7 @@ def exec_safe_globals():
 	render_safe = render_safe_globals()
 	exec_safe = NamespaceDict(
 		run_script=run_script,
-		FrappeClient=FrappeClient,
+		FrappeClient=SafeFrappeClient,
 		get_visible_columns=get_visible_columns,
 		frappe=NamespaceDict(
 			call=call_whitelisted_function,
@@ -970,8 +982,24 @@ def _validate_attribute_read(object, name):
 	if isinstance(object, types.ModuleType | types.CodeType | types.TracebackType | types.FrameType):
 		raise SyntaxError(f"Reading {object} attributes is not allowed")
 
+	if isinstance(object, _get_transport_types()):
+		raise SyntaxError(f"Reading {type(object).__name__} attributes is not allowed")
+
 	if name.startswith("_"):
 		raise AttributeError(f'"{name}" is an invalid attribute name because it starts with "_"')
+
+
+@cache
+def _get_transport_types() -> tuple[type, ...]:
+	"""Objects that open connections. Through one, sandbox code could go around the SSRF guard: an
+	adapter's proxy_manager_for opens connections in pools without the guard. A script reaches them
+	as FrappeClient's session, or an HTTP error's response.connection."""
+	from requests import Session
+	from requests.adapters import BaseAdapter
+	from urllib3 import PoolManager
+	from urllib3.connectionpool import ConnectionPool
+
+	return (Session, BaseAdapter, PoolManager, ConnectionPool)
 
 
 def _write(obj):

@@ -515,7 +515,7 @@ class TestJinjaGlobals(IntegrationTestCase):
 
 	def test_globals_override(self):
 		"""Test that when restrict_globals is parsed, the correct globals are injected."""
-		from frappe.utils.safe_exec import FrappeClient, safe_get_all
+		from frappe.utils.safe_exec import SafeFrappeClient, safe_get_all
 
 		jenv_restricted = get_jenv(restrict_globals=True)
 		self.assertIs(jenv_restricted.globals["frappe"]["get_all"], safe_get_all)
@@ -524,7 +524,7 @@ class TestJinjaGlobals(IntegrationTestCase):
 
 		jenv_unrestricted = get_jenv(restrict_globals=False)
 		self.assertIs(jenv_unrestricted.globals["frappe"]["get_all"], frappe.get_all)
-		self.assertIs(jenv_unrestricted.globals["FrappeClient"], FrappeClient)  # test exclusivity
+		self.assertIs(jenv_unrestricted.globals["FrappeClient"], SafeFrappeClient)  # test exclusivity
 
 		self.assertIsNot(jenv_restricted, jenv_unrestricted)  # globals cache check
 		self.assertIsNot(jenv_restricted.globals, jenv_unrestricted.globals)
