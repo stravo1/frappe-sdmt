@@ -26,6 +26,7 @@ from frappe.core.utils import html2text
 from frappe.frappeclient import FrappeClient
 from frappe.handler import execute_cmd
 from frappe.locale import get_date_format, get_number_format, get_time_format
+from frappe.model.base_document import BaseDocument
 from frappe.model.delete_doc import delete_doc
 from frappe.model.mapper import get_mapped_doc
 from frappe.model.rename_doc import rename_doc
@@ -952,6 +953,48 @@ UNSAFE_ATTRIBUTES = {
 	"f_trace",
 }
 
+# Methods that hand out a secret: a decrypted Password field, or a value from site config. Script
+# authors on a cell site are tenants, and the site config and some of the site's credentials are the
+# operator's. Found by searching frappe, builder and frappe_page for such methods; Server Scripts read
+# their secrets as frappe.env instead.
+SECRET_ATTRIBUTES = {
+	# Password fields, decrypted with no permission check
+	"get_password",
+	"_get_password",
+	"get_decrypted_password",
+	"decrypt",
+	"encrypt",
+	# site config
+	"conf",
+	"get_conf",
+	"get_site_config",
+	"get_common_site_config",
+	# Builder AI Provider: its API key, from site config for the Frappe provider
+	"resolved_key",
+	# Email Account and Email Queue: SMTP and IMAP credentials, from site config when no account is set up
+	"get_account_details_from_site_config",
+	"find_from_config",
+	"find_outgoing",
+	"find_default_outgoing",
+	"get_email_account",
+	"sendmail_config",
+	"get_smtp_server",
+	"get_incoming_server",
+	"get_frappe_mail_client",
+	# OAuth tokens and client secrets: Connected App, Token Cache, Email Account
+	"get_access_token",
+	"get_auth_header",
+	"get_json",
+	"get_oauth2_session",
+	"get_backend_app_token",
+	# Flow Session: the model's API key and the flow server secret
+	"server_config",
+}
+UNSAFE_ATTRIBUTES |= SECRET_ATTRIBUTES
+
+# Document methods that call another of its methods by name, so that name must pass the guard too
+DISPATCH_ATTRIBUTES = frozenset({"run_method", "run_trigger", "queue_action"})
+
 
 def _getattr_for_safe_exec(object, name, default=None):
 	# guard function for RestrictedPython
@@ -964,7 +1007,7 @@ def _getattr_for_safe_exec(object, name, default=None):
 	if isinstance(ret, types.ModuleType | types.CodeType | types.TracebackType | types.FrameType):
 		raise SyntaxError(f"Reading {type(ret)} is not allowed")
 
-	return ret
+	return _guard_dispatch(object, name, ret)
 
 
 def _get_attr_for_eval(object, name, default=ARGUMENT_NOT_SET):
@@ -972,10 +1015,14 @@ def _get_attr_for_eval(object, name, default=ARGUMENT_NOT_SET):
 
 	# Use vanilla getattr to raise correct attribute error. Safe exec has been supressing attribute
 	# error which is bad for DX/UX in general.
-	return getattr(object, name) if default is ARGUMENT_NOT_SET else getattr(object, name, default)
+	ret = getattr(object, name) if default is ARGUMENT_NOT_SET else getattr(object, name, default)
+	return _guard_dispatch(object, name, ret)
 
 
 def _validate_attribute_read(object, name):
+	if isinstance(name, str) and (name in SECRET_ATTRIBUTES):
+		raise frappe.PermissionError(f"{name} hands out a secret, which scripts cannot read")
+
 	if isinstance(name, str) and (name in UNSAFE_ATTRIBUTES):
 		raise SyntaxError(f"{name} is an unsafe attribute")
 
@@ -1000,6 +1047,17 @@ def _get_transport_types() -> tuple[type, ...]:
 	from urllib3.connectionpool import ConnectionPool
 
 	return (Session, BaseAdapter, PoolManager, ConnectionPool)
+
+
+def _guard_dispatch(object, name, value):
+	if name not in DISPATCH_ATTRIBUTES or not isinstance(object, BaseDocument):
+		return value
+
+	def dispatch(method, *args, **kwargs):
+		_validate_attribute_read(object, method)
+		return value(method, *args, **kwargs)
+
+	return dispatch
 
 
 def _write(obj):
