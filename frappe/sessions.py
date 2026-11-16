@@ -14,6 +14,7 @@ from urllib.parse import unquote
 import redis
 
 import frappe
+from frappe.session_cookie import session_cookie_name
 import frappe.translate
 import frappe.utils
 from frappe import _
@@ -258,7 +259,7 @@ class Session:
 		request = getattr(frappe.local, "request", None)
 		self.sid = cstr(
 			frappe.form_dict.pop("sid", None)
-			or unquote(request.cookies.get("sid", "Guest") if request is not None else "Guest")
+			or unquote(request.cookies.get(session_cookie_name(), "Guest") if request is not None else "Guest")
 		)
 		assert isinstance(self.sid, str), "sid must be a string after cstr normalization"
 		self.user = user
