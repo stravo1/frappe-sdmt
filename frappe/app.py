@@ -31,6 +31,7 @@ from frappe.permissions import handle_does_not_exist_error
 from frappe.utils import CallbackManager, cint, get_request_host
 from frappe.utils.data import escape_html
 from frappe.utils.error import log_error, log_error_snapshot
+from frappe.utils.memory_limit import set_memory_limit
 from frappe.website.page_renderers.error_page import ErrorPage
 from frappe.website.serve import get_response
 
@@ -45,6 +46,9 @@ preload_modules()
 preload_database_drivers()
 
 # end: module pre-loading
+
+# each web process imports this module once, at start: the gunicorn master with --preload, else each worker
+set_memory_limit()
 
 # better werkzeug default
 # this is necessary because frappe desk sends most requests as form data
