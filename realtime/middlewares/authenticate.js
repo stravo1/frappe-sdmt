@@ -31,11 +31,13 @@ function authenticate_with_frappe(socket, next) {
 	let cookies = cookie.parse(socket.request.headers.cookie || "");
 	let authorization_header = socket.request.headers.authorization;
 
-	if (!cookies.sid && !authorization_header) {
+	// an edge that serves many sites on one host names each site's session cookie (frappe/session_cookie.py)
+	const session_cookie = session_cookie_name(socket.request.headers["x-frappe-session-cookie"]);
+	if (!cookies[session_cookie] && !authorization_header) {
 		next(new Error("No authentication method used. Use cookie or authorization header."));
 		return;
 	}
-	socket.sid = cookies.sid;
+	socket.sid = cookies[session_cookie];
 	socket.authorization_header = authorization_header;
 
 	socket.frappe_request = async (path, args = {}, opts = {}) => {
@@ -109,3 +111,7 @@ function get_site_name(socket) {
 }
 
 module.exports = authenticate_with_frappe;
+
+function session_cookie_name(name) {
+	return /^__Host-[A-Za-z0-9_-]{1,64}$/.test(name || "") ? name : "sid";
+}

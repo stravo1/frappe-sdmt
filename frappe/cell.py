@@ -12,8 +12,10 @@ from frappe import _
 CELLS_FOLDER = "cells"
 SET_CONFIG_FUNCTION = "pg_catalog.set_config(text, text, boolean)"
 OLD_REGISTRY_TABLE = "__Cell Site"
-# each process keeps a looked-up domain, or a miss, this long, so unknown hosts do not reach the cells
+# each process keeps a looked-up domain, or a miss, a while, so unknown hosts do not reach the cells.
+# A miss expires sooner, so a domain that another process just added routes within seconds.
 DOMAIN_LOOKUP_SECONDS = 60
+DOMAIN_MISS_SECONDS = 5
 DOMAIN_LOOKUP_LIMIT = 10_000
 _domain_sites: dict[str, tuple[str | None, float]] = {}
 
@@ -169,7 +171,8 @@ def find_domain_site(domain: str, sites_path: str) -> str | None:
 		site = next(filter(None, (cell.get_domain_site(domain) for cell in Cell.get_cells(sites_path))), None)
 	if len(_domain_sites) >= DOMAIN_LOOKUP_LIMIT:
 		_domain_sites.clear()
-	_domain_sites[domain] = (site, time.monotonic() + DOMAIN_LOOKUP_SECONDS)
+	seconds = DOMAIN_LOOKUP_SECONDS if site else DOMAIN_MISS_SECONDS
+	_domain_sites[domain] = (site, time.monotonic() + seconds)
 	return site
 
 

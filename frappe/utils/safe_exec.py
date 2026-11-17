@@ -22,14 +22,17 @@ import frappe.integrations.utils
 import frappe.utils
 import frappe.utils.data
 from frappe import _
+from frappe.cell import is_multitenant
 from frappe.core.utils import html2text
 from frappe.frappeclient import FrappeClient
 from frappe.handler import execute_cmd
 from frappe.locale import get_date_format, get_number_format, get_time_format
+from frappe.model.base_document import BaseDocument
 from frappe.model.delete_doc import delete_doc
 from frappe.model.mapper import get_mapped_doc
 from frappe.model.rename_doc import rename_doc
 from frappe.modules import scrub
+from frappe.utils import cint
 from frappe.utils.background_jobs import enqueue, get_jobs
 from frappe.utils.caching import site_cache
 from frappe.utils.inplacevar import protected_inplacevar
@@ -479,6 +482,8 @@ def _get_ssrf_guarded_adapter_class():
 			if kwargs.get("proxies"):
 				raise BlockedRequest("Proxied requests are not permitted")
 			validate_request_url(request.url)
+			if kwargs.get("timeout") is None:
+				kwargs["timeout"] = SAFE_REQUEST_TIMEOUT
 			return super().send(request, **kwargs)
 
 	return SSRFGuardedAdapter
@@ -492,6 +497,16 @@ def get_safe_request_session():
 	# Env-configured proxies would send the request somewhere the guard can't see.
 	session.trust_env = False
 	return session
+
+
+class SafeFrappeClient(FrappeClient):
+	"""The sandbox's FrappeClient: every request, the login too, goes through the SSRF guard."""
+
+	def __init__(self, url, username=None, password=None, *args, **kwargs):
+		super().__init__(url, None, None, *args, **kwargs)
+		self.session = get_safe_request_session()
+		if username and password:
+			self._login(username, password)
 
 
 def make_safe_request(method: str, url: str, **kwargs):
@@ -519,6 +534,75 @@ def make_safe_patch_request(url: str, **kwargs):
 
 def make_safe_delete_request(url: str, **kwargs):
 	return make_safe_request("DELETE", url, **kwargs)
+
+
+SANDBOX_MAIL_DAILY_LIMIT = 100
+SANDBOX_MAIL_ROLE = "Website Manager"
+
+
+def safe_sendmail(*args, **kwargs):
+	"""frappe.sendmail for sandbox code. On a cell site the tenant writes the scripts and the operator's
+	mail server sends the mail, so a script may only mail the site's own editors and form-notification
+	addresses, and at most `sandbox_mail_daily_limit` addresses a day."""
+	if is_multitenant():
+		arguments = inspect.signature(frappe.sendmail).bind(*args, **kwargs).arguments
+		addresses = [
+			address
+			for field in ("recipients", "cc", "bcc")
+			for address in _mail_addresses(arguments.get(field))
+		]
+		_check_sandbox_mail_recipients(addresses)
+		_count_sandbox_mail(len(addresses))
+	return frappe.sendmail(*args, **kwargs)
+
+
+def _mail_addresses(value) -> list[str]:
+	"""Each address as SMTP will read it: smtplib parses a recipient with email.utils.parseaddr."""
+	from email.utils import parseaddr
+
+	items = [value] if isinstance(value, str) else list(value or [])
+	return [parseaddr(email)[1].lower() for item in items for email in frappe.utils.split_emails(item)]
+
+
+def _check_sandbox_mail_recipients(addresses: list[str]):
+	allowed = get_sandbox_mail_recipients()
+	for address in addresses:
+		if address not in allowed:
+			frappe.throw(
+				_(
+					"Scripts on this site can only send email to its editors and form notification addresses, not {0}"
+				).format(frappe.bold(address or _("an unreadable address"))),
+				frappe.PermissionError,
+				title=_("Recipient Not Allowed"),
+			)
+
+
+def get_sandbox_mail_recipients() -> set[str]:
+	"""The site's enabled users with the Website Manager role, and the addresses in its
+	`form_notification_recipients` config."""
+	managers = frappe.get_all(
+		"Has Role", filters={"role": SANDBOX_MAIL_ROLE, "parenttype": "User"}, pluck="parent"
+	)
+	emails = frappe.get_all("User", filters={"name": ("in", managers), "enabled": 1}, pluck="email")
+	return {email.lower() for email in emails if email} | set(
+		_mail_addresses(frappe.conf.get("form_notification_recipients"))
+	)
+
+
+def _count_sandbox_mail(count: int):
+	limit = cint(frappe.conf.get("sandbox_mail_daily_limit", SANDBOX_MAIL_DAILY_LIMIT))
+	key = frappe.cache.make_key(f"sandbox_mail:{frappe.utils.nowdate()}")
+	frappe.cache.set(key, 0, ex=2 * 24 * 60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
+	if frappe.cache.incrby(key, count) > limit:
+		# a refused call does not use up the day's budget
+		frappe.cache.decrby(key, count)
+		frappe.throw(
+			_("Scripts on this site can send email to {0} addresses a day, and today's are used up").format(
+				limit
+			),
+			frappe.RateLimitExceededError,
+			title=_("Daily Email Limit Reached"),
+		)
 
 
 def render_safe_globals():
@@ -681,7 +765,7 @@ def exec_safe_globals():
 	render_safe = render_safe_globals()
 	exec_safe = NamespaceDict(
 		run_script=run_script,
-		FrappeClient=FrappeClient,
+		FrappeClient=SafeFrappeClient,
 		get_visible_columns=get_visible_columns,
 		frappe=NamespaceDict(
 			call=call_whitelisted_function,
@@ -692,7 +776,7 @@ def exec_safe_globals():
 			get_mapped_doc=get_mapped_doc,
 			rename_doc=rename_doc,
 			delete_doc=delete_doc,
-			sendmail=frappe.sendmail,
+			sendmail=safe_sendmail,
 			get_print=frappe.get_print,
 			attach_print=frappe.attach_print,
 			# make_get_request is inherited from render_safe_globals; re-listing the same
@@ -940,6 +1024,48 @@ UNSAFE_ATTRIBUTES = {
 	"f_trace",
 }
 
+# Methods that hand out a secret: a decrypted Password field, or a value from site config. Script
+# authors on a cell site are tenants, and the site config and some of the site's credentials are the
+# operator's. Found by searching frappe, builder and frappe_page for such methods; Server Scripts read
+# their secrets as frappe.env instead.
+SECRET_ATTRIBUTES = {
+	# Password fields, decrypted with no permission check
+	"get_password",
+	"_get_password",
+	"get_decrypted_password",
+	"decrypt",
+	"encrypt",
+	# site config
+	"conf",
+	"get_conf",
+	"get_site_config",
+	"get_common_site_config",
+	# Builder AI Provider: its API key, from site config for the Frappe provider
+	"resolved_key",
+	# Email Account and Email Queue: SMTP and IMAP credentials, from site config when no account is set up
+	"get_account_details_from_site_config",
+	"find_from_config",
+	"find_outgoing",
+	"find_default_outgoing",
+	"get_email_account",
+	"sendmail_config",
+	"get_smtp_server",
+	"get_incoming_server",
+	"get_frappe_mail_client",
+	# OAuth tokens and client secrets: Connected App, Token Cache, Email Account
+	"get_access_token",
+	"get_auth_header",
+	"get_json",
+	"get_oauth2_session",
+	"get_backend_app_token",
+	# Flow Session: the model's API key and the flow server secret
+	"server_config",
+}
+UNSAFE_ATTRIBUTES |= SECRET_ATTRIBUTES
+
+# Document methods that call another of its methods by name, so that name must pass the guard too
+DISPATCH_ATTRIBUTES = frozenset({"run_method", "run_trigger", "queue_action"})
+
 
 def _getattr_for_safe_exec(object, name, default=None):
 	# guard function for RestrictedPython
@@ -952,7 +1078,7 @@ def _getattr_for_safe_exec(object, name, default=None):
 	if isinstance(ret, types.ModuleType | types.CodeType | types.TracebackType | types.FrameType):
 		raise SyntaxError(f"Reading {type(ret)} is not allowed")
 
-	return ret
+	return _guard_dispatch(object, name, ret)
 
 
 def _get_attr_for_eval(object, name, default=ARGUMENT_NOT_SET):
@@ -960,18 +1086,49 @@ def _get_attr_for_eval(object, name, default=ARGUMENT_NOT_SET):
 
 	# Use vanilla getattr to raise correct attribute error. Safe exec has been supressing attribute
 	# error which is bad for DX/UX in general.
-	return getattr(object, name) if default is ARGUMENT_NOT_SET else getattr(object, name, default)
+	ret = getattr(object, name) if default is ARGUMENT_NOT_SET else getattr(object, name, default)
+	return _guard_dispatch(object, name, ret)
 
 
 def _validate_attribute_read(object, name):
+	if isinstance(name, str) and (name in SECRET_ATTRIBUTES):
+		raise frappe.PermissionError(f"{name} hands out a secret, which scripts cannot read")
+
 	if isinstance(name, str) and (name in UNSAFE_ATTRIBUTES):
 		raise SyntaxError(f"{name} is an unsafe attribute")
 
 	if isinstance(object, types.ModuleType | types.CodeType | types.TracebackType | types.FrameType):
 		raise SyntaxError(f"Reading {object} attributes is not allowed")
 
+	if isinstance(object, _get_transport_types()):
+		raise SyntaxError(f"Reading {type(object).__name__} attributes is not allowed")
+
 	if name.startswith("_"):
 		raise AttributeError(f'"{name}" is an invalid attribute name because it starts with "_"')
+
+
+@cache
+def _get_transport_types() -> tuple[type, ...]:
+	"""Objects that open connections. Through one, sandbox code could go around the SSRF guard: an
+	adapter's proxy_manager_for opens connections in pools without the guard. A script reaches them
+	as FrappeClient's session, or an HTTP error's response.connection."""
+	from requests import Session
+	from requests.adapters import BaseAdapter
+	from urllib3 import PoolManager
+	from urllib3.connectionpool import ConnectionPool
+
+	return (Session, BaseAdapter, PoolManager, ConnectionPool)
+
+
+def _guard_dispatch(object, name, value):
+	if name not in DISPATCH_ATTRIBUTES or not isinstance(object, BaseDocument):
+		return value
+
+	def dispatch(method, *args, **kwargs):
+		_validate_attribute_read(object, method)
+		return value(method, *args, **kwargs)
+
+	return dispatch
 
 
 def _write(obj):

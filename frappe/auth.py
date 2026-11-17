@@ -18,6 +18,7 @@ import frappe.utils.user
 from frappe import _
 from frappe.apps import get_default_app, get_default_path
 from frappe.core.doctype.activity_log.activity_log import add_authentication_log
+from frappe.session_cookie import cookie_name, cookie_path, must_be_secure
 from frappe.sessions import Session, clear_sessions, delete_session, get_expiry_in_seconds
 from frappe.translate import get_language
 from frappe.twofactor import (
@@ -437,11 +438,12 @@ class CookieManager:
 		request = getattr(frappe.local, "request", None)
 		if not secure and request is not None:
 			secure = request.scheme == "https"
+		secure = secure or must_be_secure(cookie_name(key))
 		if (
 			deduplicate
 			and not (expires or max_age)
 			and request is not None
-			and unquote(request.cookies.get(key, "")) == value
+			and unquote(request.cookies.get(cookie_name(key), "")) == value
 		):
 			self.cookies.pop(key, None)
 			return
@@ -465,10 +467,12 @@ class CookieManager:
 
 	def flush_cookies(self, response: Response):
 		for key, opts in self.cookies.items():
+			name = cookie_name(key)
 			response.set_cookie(
-				key,
+				name,
 				quote((opts.get("value") or "").encode("utf-8")),
 				expires=opts.get("expires"),
+				path=cookie_path(name),
 				secure=opts.get("secure"),
 				httponly=opts.get("httponly"),
 				samesite=opts.get("samesite"),
@@ -478,7 +482,8 @@ class CookieManager:
 		# expires yesterday!
 		expires = datetime.datetime.now() + datetime.timedelta(days=-1)
 		for key in set(self.to_delete):
-			response.set_cookie(key, "", expires=expires)
+			name = cookie_name(key)
+			response.set_cookie(name, "", expires=expires, path=cookie_path(name), secure=must_be_secure(name))
 
 
 @frappe.whitelist()

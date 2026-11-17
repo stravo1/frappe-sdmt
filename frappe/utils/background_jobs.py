@@ -32,6 +32,7 @@ from frappe.utils.caching import site_cache
 from frappe.utils.commands import log
 from frappe.utils.data import sbool
 from frappe.utils.logger import install_site_log_records
+from frappe.utils.memory_limit import set_memory_limit
 from frappe.utils.redis_queue import RedisQueue
 
 # TTL to keep RQ job logs in redis for.
@@ -449,6 +450,7 @@ def start_worker(
 		setup_loghandlers("ERROR")
 
 	set_niceness()
+	set_memory_limit()
 
 	logging_level = "INFO"
 	if quiet:
@@ -560,6 +562,7 @@ def start_worker_pool(
 		setup_loghandlers("ERROR")
 
 	set_niceness()
+	set_memory_limit()
 	logging_level = "INFO"
 	if quiet:
 		logging_level = "WARNING"
