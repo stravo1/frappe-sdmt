@@ -26,6 +26,23 @@ class TestRateLimiter(IntegrationTestCase):
 		second.take()
 		second.release()
 
+	def test_a_static_file_of_an_app_takes_no_request_slot(self):
+		frappe.conf.max_concurrent_requests_per_site = 1
+		self.addCleanup(frappe.conf.pop, "max_concurrent_requests_per_site")
+		self.addCleanup(
+			lambda: hasattr(frappe.local, "site_request_slot") and delattr(frappe.local, "site_request_slot")
+		)
+		busy = SiteRequestSlot(1)
+		busy.take()
+		self.addCleanup(busy.release)
+
+		set_request(method="GET", path="/_test/static-file-test.png")
+		frappe.rate_limiter.apply()
+
+		set_request(method="GET", path="/_test/_test_folder")
+		with self.assertRaises(frappe.TooManyRequestsError):
+			frappe.rate_limiter.apply()
+
 	def test_a_request_that_raises_out_of_the_app_gives_its_slot_back(self):
 		from frappe.app import after_response_wrapper
 

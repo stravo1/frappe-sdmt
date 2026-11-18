@@ -31,28 +31,13 @@ class StaticPage(BaseRenderer):
 		self.set_file_path()
 
 	def set_file_path(self):
-		self.file_path = ""
-		if not self.is_valid_file_path():
-			return
-		for app in frappe.get_active_apps():
-			app_path = Path(frappe.get_app_path(app, "www"))
-			requested_path = (app_path / self.path).resolve()
-			if (
-				requested_path.is_relative_to(app_path)
-				and requested_path.is_file()
-				and is_binary_file(requested_path)
-			):
-				self.file_path = requested_path
-				break
+		self.file_path = get_static_file_path(self.path, frappe.get_active_apps()) or ""
 
 	def can_render(self):
 		return self.is_valid_file_path() and self.file_path
 
 	def is_valid_file_path(self):
-		extension = self.path.rsplit(".", 1)[-1] if "." in self.path else ""
-		if extension in UNSUPPORTED_STATIC_PAGE_TYPES:
-			return False
-		return True
+		return is_valid_static_path(self.path)
 
 	def render(self):
 		# file descriptor to be left open, closed by middleware
@@ -60,3 +45,24 @@ class StaticPage(BaseRenderer):
 		response = Response(wrap_file(frappe.local.request.environ, f), direct_passthrough=True)
 		response.mimetype = mimetypes.guess_type(self.file_path)[0] or "application/octet-stream"
 		return response
+
+
+def is_valid_static_path(path: str) -> bool:
+	extension = path.rsplit(".", 1)[-1] if "." in path else ""
+	return extension not in UNSUPPORTED_STATIC_PAGE_TYPES
+
+
+def get_static_file_path(path: str, apps: list[str]) -> Path | None:
+	"""The binary file at `path` in the `www` folder of the first of `apps` that has one."""
+	if not is_valid_static_path(path):
+		return None
+	for app in apps:
+		app_path = Path(frappe.get_app_path(app, "www"))
+		requested_path = (app_path / path).resolve()
+		if (
+			requested_path.is_relative_to(app_path)
+			and requested_path.is_file()
+			and is_binary_file(requested_path)
+		):
+			return requested_path
+	return None

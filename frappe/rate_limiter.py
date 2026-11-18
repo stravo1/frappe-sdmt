@@ -3,7 +3,7 @@
 
 import time
 from collections.abc import Callable
-from functools import wraps
+from functools import lru_cache, wraps
 
 from werkzeug.wrappers import Response
 
@@ -20,9 +20,25 @@ def apply():
 	if rate_limit:
 		frappe.local.rate_limiter = RateLimiter(rate_limit["limit"], rate_limit["window"])
 		frappe.local.rate_limiter.apply()
-	if limit := cint(frappe.conf.max_concurrent_requests_per_site):
+	if (limit := cint(frappe.conf.max_concurrent_requests_per_site)) and not is_static_file_request():
 		frappe.local.site_request_slot = SiteRequestSlot(limit)
 		frappe.local.site_request_slot.take()
+
+
+def is_static_file_request() -> bool:
+	"""A file from an app's `www` folder, such as Builder's template previews, ends fast, so it holds no
+	web worker for long. The site's apps need the database, so this looks in every app of the bench."""
+	request = getattr(frappe.local, "request", None)
+	if not request or request.method not in ("GET", "HEAD"):
+		return False
+	return bool(get_bench_static_file(request.path.strip("/"), tuple(frappe.get_all_apps())))
+
+
+@lru_cache(maxsize=4096)
+def get_bench_static_file(path: str, apps: tuple[str, ...]):
+	from frappe.website.page_renderers.static_page import get_static_file_path
+
+	return get_static_file_path(path, list(apps))
 
 
 def update():
