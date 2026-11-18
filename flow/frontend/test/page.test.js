@@ -470,7 +470,7 @@ test("boot is refetched only for the records it lists, skills when a skill or an
 	dom.window.Storage.prototype.setItem = setItem;
 });
 
-test("without a model the normal page shows the setup state and no composer, and keeps to the screen a phone's keyboard leaves; an admin connects there and picks a model, and anyone else asks an admin", async (t) => {
+test("without a model the normal page shows the setup state and no composer, and keeps to the screen a phone's keyboard leaves; an admin connects there and picks a model, and anyone else is told an admin needs to", async (t) => {
 	// the keyboard shrinks only the visible part of the page; a pinch zoom does too, by its scale
 	const viewport = Object.assign(new dom.window.EventTarget(), { height: 844, scale: 1 });
 	const { scrollTo } = dom.window;
@@ -552,16 +552,11 @@ test("without a model the normal page shows the setup state and no composer, and
 	await nextTick();
 	assert.equal(pick().getAttribute("provider"), "anthropic");
 
-	// anyone else asks an admin, and is told who heard
-	transport.answers["frappe.flow.api.setup.ask_admin"] = { admins: ["Ann", "Bob"] };
+	// anyone else is told an admin needs to connect a provider
 	const user = mountSetup({});
 	assert.equal(user.setup.querySelector("[data-stub=ConnectSetup]"), null);
-	const ask = () => user.setup.querySelector("button");
-	assert.equal(ask().textContent, "Ask an admin to connect Flow");
-	ask().click();
-	await until(() => ask().textContent === "Asked");
-	assert.ok(ask().disabled, "asked once");
-	assert.ok(user.setup.textContent.includes("Ann and Bob have a note."));
+	assert.equal(user.setup.querySelector("button"), null);
+	assert.ok(user.setup.textContent.includes("An admin needs to connect a provider first."));
 });
 
 test("an explicit conversation URL opens even outside the recent session list, syncing a run that ended as it opened", async (t) => {
@@ -589,6 +584,36 @@ test("an explicit conversation URL opens even outside the recent session list, s
 	assert.equal(args("frappe.flow.api.session").session, "older");
 	assert.equal(router.currentRoute.value.path, "/s/older");
 	assert.deepEqual(args("frappe.flow.api.sync_session"), { session: "older" });
+});
+
+test("in the panel a chat that cannot open gives way to a new one without a word, unless an app asked for it", async (t) => {
+	const { toast } = await import("./helpers/components.js");
+	const { setAskedSession } = await loadModule("panel.js");
+	const saved = { ...transport.answers };
+	setPanel("desk");
+	t.after(() => {
+		Object.assign(transport.answers, saved);
+		setPanel(null);
+		setAskedSession(null);
+	});
+	transport.answers["frappe.flow.api.session"] = ({ session }) => {
+		throw new Error(`Flow Session ${session} not found`);
+	};
+	toast.errors.length = 0;
+
+	// the chat the panel last showed, since deleted
+	await router.replace("/s/gone");
+	transport.calls.length = 0;
+	mountPage(t);
+	await until(() => called("frappe.flow.api.session") && router.currentRoute.value.path === "/");
+	assert.deepEqual(toast.errors, []);
+
+	// one an app asked for
+	setAskedSession("wrong");
+	await router.replace("/s/wrong");
+	await until(() => toast.errors.length);
+	assert.deepEqual(toast.errors, ["Flow Session wrong not found"]);
+	await until(() => router.currentRoute.value.path === "/");
 });
 
 test("the chat list offers the next page on demand and asks for it past the last row", async (t) => {
@@ -895,6 +920,27 @@ test("a loading chat shows the agent and model of its sidebar row, and names non
 	pending[1]();
 	await until(() => agent() === "Reviewer");
 	assert.ok(el.textContent.includes("Sonnet"));
+});
+
+test("the page offers no thinking levels: the model button opens the models alone, and no command sets one", async (t) => {
+	await router.replace("/");
+	const el = mountPage(t);
+	await until(() => el.querySelector("fieldset button[title='Sonnet']"));
+	const model = el.querySelector("fieldset button[title='Sonnet']");
+	model.click();
+	await nextTick();
+	assert.ok(model.parentElement.querySelector("[data-stub=ModelPalette]"));
+	assert.equal(model.parentElement.querySelector("[data-palette-item]"), null);
+	model.click();
+	await nextTick();
+
+	const textarea = el.querySelector("textarea");
+	textarea.value = "/";
+	textarea.dispatchEvent(new Event("input"));
+	await nextTick();
+	const commands = [...el.querySelectorAll("[data-palette-item]")].map((row) => row.textContent);
+	assert.ok(commands.some((command) => command.includes("Choose the model")));
+	assert.ok(!commands.some((command) => command.includes("Thinking")));
 });
 
 test("a first message sent while the chat list loads keeps the page on its new chat, as does an address asking for one", async (t) => {

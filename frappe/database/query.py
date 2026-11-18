@@ -26,7 +26,13 @@ from frappe.database.utils import (
 	is_order_by_in_select,
 )
 from frappe.model import CORE_DOCTYPES as PERMITTED_CORE_DOCTYPES
-from frappe.model import OPTIONAL_FIELDS, get_permitted_fields, numeric_fieldtypes
+from frappe.model import (
+	DEFAULT_FIELDS,
+	OPTIONAL_FIELDS,
+	child_table_fields,
+	get_permitted_fields,
+	numeric_fieldtypes,
+)
 from frappe.model.document import DOCTYPES_FOR_DOCTYPE, Document
 from frappe.query_builder import Criterion, Field, Order, functions
 from frappe.query_builder.custom import Month, MonthName, Quarter, Year
@@ -47,6 +53,7 @@ CORE_DOCTYPES = DOCTYPES_FOR_DOCTYPE | frozenset(
 
 
 TABLES_WITHOUT_DOCTYPE = frozenset(("Singles", "Sessions", "Series"))
+STANDARD_FIELDS = DEFAULT_FIELDS | OPTIONAL_FIELDS | frozenset(child_table_fields)
 
 # What MariaDB coerces `''` to in `is set`; postgres rejects `''` for these columns.
 # No real date equals MariaDB's zero date, so only NULL is empty for dates.
@@ -1020,8 +1027,6 @@ class Engine:
 			else:
 				# Field belongs to the main doctype or doctype wasn't specified differently
 				# If doctype wasn't specified, and the field isn't a standard field and doesn't exist in main doctype, check child tables
-				from frappe.model import child_table_fields, default_fields, optional_fields
-
 				if self.doctype in CORE_DOCTYPES:
 					meta = None
 				else:
@@ -1033,7 +1038,7 @@ class Engine:
 				if (
 					meta
 					and not doctype
-					and target_fieldname not in default_fields + optional_fields + child_table_fields
+					and target_fieldname not in STANDARD_FIELDS
 					and not meta.has_field(target_fieldname)
 				):
 					for df in meta.get_table_fields(include_computed=True):
@@ -1083,8 +1088,11 @@ class Engine:
 		if fieldname in OPTIONAL_FIELDS:
 			return
 
-		# Skip field permission check if doctype has no permissions defined
 		meta = frappe.get_meta(doctype)
+		if not parent_doctype and meta.istable:
+			parent_doctype = self.parent_doctype or self.doctype
+
+		# Skip field permission check if doctype has no permissions defined
 		if not meta.get_permissions(parenttype=parent_doctype):
 			return
 
@@ -1712,8 +1720,8 @@ class Engine:
 			elif isinstance(field, Field):
 				if field.name == "*":
 					# Expand '*' to include all permitted fields
-					# Avoid reparsing '*' recursively by passing the actual list
-					allowed_fields.extend(self.parse_fields(list(permitted_fields_set)))
+					# Permitted fields are plain fieldnames from meta and need no parsing
+					allowed_fields.extend(self.table[fieldname] for fieldname in permitted_fields_set)
 				# Check if the field name is an optional field (like _user_tags) or in permitted fields
 				elif field.name in OPTIONAL_FIELDS or field.name in permitted_fields_set:
 					allowed_fields.append(field)
@@ -2725,7 +2733,8 @@ class SQLFunctionParser:
 		elif "`" in arg:
 			if parsed := self.engine._parse_backtick_field_notation(arg):
 				table_name, field_name = parsed
-				self.engine.check_select_field_permission(table_name, field_name)
+				parent_doctype = self.engine.parent_doctype if table_name == self.engine.doctype else None
+				self.engine.check_select_field_permission(table_name, field_name, parent_doctype)
 				return Table(f"tab{table_name}")[field_name]
 			else:
 				frappe.throw(
@@ -2775,4 +2784,6 @@ class SQLFunctionParser:
 
 	def _check_function_field_permission(self, field_name: str):
 		if self.engine.apply_permissions and self.engine.doctype:
-			self.engine.check_select_field_permission(self.engine.doctype, field_name)
+			self.engine.check_select_field_permission(
+				self.engine.doctype, field_name, self.engine.parent_doctype
+			)

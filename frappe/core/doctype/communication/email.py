@@ -92,6 +92,9 @@ def make(
 			category=DeprecationWarning,
 		)
 
+	if not frappe.permissions.is_system_user():
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
+
 	if doctype and name:
 		frappe.has_permission(doctype, doc=name, ptype="email", throw=True)
 	else:
@@ -101,9 +104,10 @@ def make(
 		frappe.has_permission("Letter Head", doc=letterhead, ptype="read", throw=True)
 
 	if print_format:
-		from frappe.printing.doctype.print_format.print_format import check_print_format_roles_by_name
+		from frappe.utils.print_utils import _print_format_doc_or_none
 
-		check_print_format_roles_by_name(print_format)
+		print_format_doc = _print_format_doc_or_none(print_format, doctype)
+		print_format = print_format_doc.name if print_format_doc else "Standard"
 
 	if raw_html and not (
 		email_template and frappe.get_cached_value("Email Template", email_template, "use_html")

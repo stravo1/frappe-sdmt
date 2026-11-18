@@ -3,10 +3,12 @@
 
 import json
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import frappe
 import frappe.utils
 import frappe.utils.scheduler
+from frappe.core.doctype.user.test_user import test_user
 from frappe.desk.form import assign_to
 from frappe.tests import IntegrationTestCase
 
@@ -22,7 +24,6 @@ def get_test_notification(config):
 		yield notification
 	finally:
 		notification.delete()
-		frappe.db.commit()
 
 
 @contextmanager
@@ -52,7 +53,6 @@ def get_test_doctype_with_attach_field(doctype_name="Test Attach Doctype"):
 	finally:
 		frappe.db.delete(doctype_name)
 		frappe.delete_doc_if_exists("DocType", doctype_name, force=1)
-		frappe.db.commit()
 
 
 @contextmanager
@@ -67,11 +67,11 @@ def create_test_file(file_name="test_attachment.txt", content="Test file content
 
 	finally:
 		frappe.delete_doc_if_exists("File", file_doc.name, force=1)
-		frappe.db.commit()
 
 
 class TestNotification(IntegrationTestCase):
 	def setUp(self):
+		self.enterContext(patch.object(frappe.db, "_disable_transaction_control", 1))
 		frappe.set_user("test@example.com")
 
 		if not frappe.db.exists("Notification", {"name": "ToDo Status Update"}, "name"):
@@ -208,10 +208,7 @@ class TestNotification(IntegrationTestCase):
 		notification.send_alert_on = "New"
 		notification.message = "test"
 
-		recipent = frappe.new_doc("Notification Recipient")
-		recipent.receiver_by_document_field = "owner"
-
-		notification.recipents = recipent
+		notification.append("recipients", {"receiver_by_document_field": "owner"})
 		notification.condition = "test"
 
 		self.assertRaises(frappe.ValidationError, notification.save)
@@ -348,6 +345,7 @@ class TestNotification(IntegrationTestCase):
 		notification.event = "Minutes Before"
 		notification.datetime_changed = "starts_on"
 		notification.message = "Test message"
+		notification.append("recipients", {"receiver_by_document_field": "owner"})
 
 		# Test negative value
 		notification.minutes_offset = -5
@@ -380,7 +378,6 @@ class TestNotification(IntegrationTestCase):
 				"recipients": [{"receiver_by_document_field": "owner"}],
 			}
 		).insert()
-		frappe.db.commit()  # nosemgrep
 
 		event = frappe.new_doc("Event")
 		event.subject = "test-2"
@@ -559,6 +556,46 @@ class TestNotification(IntegrationTestCase):
 			recipients, _, _ = n.get_list_of_recipients(todo, get_context(todo))
 			todo.delete()
 			self.assertEqual(recipients, [frappe.db.get_value("User", "Administrator", "email")])
+
+	def test_notification_to_user_fields(self):
+		notification = frappe.new_doc("Notification", document_type="User Group")
+		notification.append("recipients", {"receiver_by_document_field": "owner"})
+		notification.append("recipients", {"receiver_by_document_field": "user,user_group_members"})
+
+		with (
+			test_user(roles=[], generated_id=True) as owner,
+			test_user(roles=[], generated_id=True) as member,
+		):
+			group = frappe.get_doc(
+				doctype="User Group",
+				owner=owner.name,
+				user_group_members=[{"user": member.name}, {"user": "Administrator"}],
+			)
+			recipients, _, _ = notification.get_list_of_recipients(group, get_context(group))
+
+			self.assertCountEqual(
+				recipients,
+				[owner.email, member.email, frappe.db.get_value("User", "Administrator", "email")],
+			)
+
+	def test_notification_to_all_assignees(self):
+		notification = frappe.new_doc("Notification", document_type="ToDo", send_to_all_assignees=1)
+		todo = frappe.get_doc(doctype="ToDo", description="Assigned to two users").insert()
+
+		with test_user(roles=[], generated_id=True) as user:
+			for allocated_to in (user.name, "Administrator"):
+				frappe.get_doc(
+					doctype="ToDo",
+					description="Assignment",
+					allocated_to=allocated_to,
+					reference_type="ToDo",
+					reference_name=todo.name,
+				).insert()
+			recipients, _, _ = notification.get_list_of_recipients(todo, get_context(todo))
+
+			self.assertCountEqual(
+				recipients, [user.email, frappe.db.get_value("User", "Administrator", "email")]
+			)
 
 	def test_notification_value_change_casted_types(self):
 		"""Make sure value change event dont fire because of incorrect type comparisons."""
@@ -880,11 +917,13 @@ class TestNotification(IntegrationTestCase):
 				"doctype": "Email Template",
 				"name": "Test Empty Email Template",
 				"subject": "x",
-				"response": "",
+				"use_html": 1,
+				"response_html": "",
 			}
 		).insert()
 
 		notification = frappe.new_doc("Notification")
+		notification.name = "Test Empty Email Template Notification"
 		notification.document_type = "ToDo"
 		notification.event = "Save"
 		notification.channel = "Email"

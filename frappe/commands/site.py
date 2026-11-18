@@ -1476,8 +1476,11 @@ def _drop_site(
 		drop_cell_site()
 	else:
 		click.secho("Dropping site database and user", fg="green")
+		frappe.db.close()
+
 		frappe.flags.root_login = db_root_username
 		frappe.flags.root_password = db_root_password
+
 		drop_user_and_database(frappe.conf.db_name, frappe.conf.db_user)
 
 	archived_sites_path = archived_sites_path or os.path.join(

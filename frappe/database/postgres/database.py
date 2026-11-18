@@ -2,6 +2,7 @@ import datetime
 import re
 from contextlib import contextmanager
 from decimal import Decimal
+from functools import lru_cache
 from itertools import batched
 
 import psycopg
@@ -140,11 +141,6 @@ SKIP_DATA_TOKEN_REGEX = r"""
 	    | /\*.*?\*/                          # block comment
 	  )
 """
-# an int compared with =, < or >, quoted so postgres casts it to the column's type
-PG_TRANSFORM_PATTERN = re.compile(
-	SKIP_DATA_TOKEN_REGEX + r"| (?P<operator>[=><]+)\s*(?P<number>[+-]?\d+)(\.0)?(?![a-zA-Z\.\d])",
-	flags=re.DOTALL | re.VERBOSE,
-)
 # tables from framework_postgres.sql, which every site of a cell has from the start
 # columns that a cell adds to tables, which documents and queries never name
 CELL_COLUMNS = frozenset((TENANT_COLUMN, CUSTOM_COLUMN))
@@ -183,9 +179,13 @@ UNIQUE_KEY_PATTERN = re.compile(
 	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
 # MySQL's REGEXP / NOT REGEXP -> postgres `~*` / `!~*` (case-insensitive, matching MySQL's default
-# collation).
-REGEXP_PATTERN = re.compile(
-	SKIP_DATA_TOKEN_REGEX + r"| \s(?P<negated>NOT\s+)?REGEXP\s",
+# collation), and integers compared against are quoted, so postgres casts them to the column's type.
+MYSQL_SYNTAX_PATTERN = re.compile(
+	SKIP_DATA_TOKEN_REGEX
+	+ r"""
+	| \s(?P<negated>NOT\s+)?REGEXP\s
+	| (?P<operator>[=><]+)\s*(?P<integer>[+-]?\d+)(?:\.0)?(?![a-zA-Z.\d])
+	""",
 	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
 # A string continued on a new line keeps its type.
@@ -229,15 +229,11 @@ def _prefix_unique_key(match: re.Match) -> str:
 	return f'{match.group("unique")}"{TENANT_COLUMN}", '
 
 
-def _quote_compared_number(match: re.Match) -> str:
+def _rewrite_mysql_syntax(match: re.Match) -> str:
 	if (skipped := match.group("skip")) is not None:
 		return skipped
-	return f"{match.group('operator')} '{match.group('number')}'"
-
-
-def _replace_regexp_operator(match: re.Match) -> str:
-	if (skipped := match.group("skip")) is not None:
-		return skipped
+	if (operator := match.group("operator")) is not None:
+		return f"{operator} '{match.group('integer')}'"
 	return " !~* " if match.group("negated") else " ~* "
 
 
@@ -1324,26 +1320,24 @@ def _integral_floats_as_ints(row, integer_positions):
 
 def modify_query(query):
 	""" "Modifies query according to the requirements of postgres"""
+	return _modify_query(str(query), is_multitenant())
+
+
+# Values are bound separately, so the same query text repeats across requests.
+# A cell site and a classic site rewrite the same text differently, so the cache key has both.
+@lru_cache(maxsize=1024)
+def _modify_query(query: str, multitenant: bool) -> str:
 	# replace ` with " only where a backtick delimits an identifier
-	query = convert_backtick_identifiers(str(query))
+	query = convert_backtick_identifiers(query)
 	query = replace_locate_with_strpos(query)
-	# MySQL REGEXP operator -> postgres case-insensitive regex match
-	query = REGEXP_PATTERN.sub(_replace_regexp_operator, query)
+	query = MYSQL_SYNTAX_PATTERN.sub(_rewrite_mysql_syntax, query)
 	# select from requires ""
 	query = FROM_TAB_PATTERN.sub(r'from "tab\1"', query)
-	if is_multitenant():
+	if multitenant:
 		query = ON_CONFLICT_PATTERN.sub(_prefix_conflict_target, query)
 		if "unique" in query.lower():
 			query = UNIQUE_KEY_PATTERN.sub(_prefix_unique_key, query)
-
-	# only find int (with/without signs), ignore decimals (with/without signs), ignore hashes (which start with numbers),
-	# drop .0 from decimals and add quotes around them
-	#
-	# >>> query = "c='abcd' , a >= 45, b = -45.0, c =   40, d=4500.0, e=3500.53, f=40psdfsd, g=9092094312, h=12.00023"
-	# >>> re.sub(r"([=><]+)\s*([+-]?\d+)(\.0)?(?![a-zA-Z\.\d])", r"\1 '\2'", query)
-	# 	"c='abcd' , a >= '45', b = '-45', c = '40', d= '4500', e=3500.53, f=40psdfsd, g= '9092094312', h=12.00023
-
-	return PG_TRANSFORM_PATTERN.sub(_quote_compared_number, query)
+	return query
 
 
 def check_single_statement(query: str, standard_strings: bool) -> None:

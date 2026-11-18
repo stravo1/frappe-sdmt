@@ -85,7 +85,37 @@ def get_email_address(user=None):
 	if not user:
 		user = frappe.session.user
 
-	return frappe.db.get_value("User", user, "email")
+	return frappe.get_cached_value("User", user, "email")
+
+
+def get_email_addresses(users: Iterable[str]) -> set[str]:
+	"""Return the emails of the given users.
+
+	Not aligned with `users`: Guest, users that don't exist and users without an email are left out.
+	"""
+	users = {user for user in users if user}
+	if not users:
+		return set()
+
+	return set(
+		frappe.get_all(
+			"User",
+			filters=[["name", "in", users], ["name", "!=", "Guest"], ["email", "is", "set"]],
+			pluck="email",
+		)
+	)
+
+
+def get_user_by_email(email: str, *, include_standard_users: bool = False) -> str | None:
+	"""Return the ID of the user with this email, or None.
+
+	Administrator and Guest are left out unless `include_standard_users` is True.
+	"""
+	filters = {"email": email.strip().lower()}
+	if not include_standard_users:
+		filters["name"] = ("not in", frappe.STANDARD_USERS)
+
+	return frappe.db.get_value("User", filters)
 
 
 def get_formatted_email(user, mail=None):
@@ -114,10 +144,15 @@ def extract_email_id(email: str) -> str:
 	return cstr(parse_addr(email)[1])
 
 
-def validate_phone_number_with_country_code(phone_number: str, fieldname: str) -> None:
+def validate_phone_number_with_country_code(
+	phone_number: str, fieldname: str | None = None, label: str | None = None
+) -> None:
 	from phonenumbers import NumberParseException, is_valid_number, parse
 
 	from frappe import _
+
+	if not (fieldname or label):
+		raise TypeError("validate_phone_number_with_country_code() requires a fieldname or label")
 
 	if not phone_number:
 		return
@@ -135,7 +170,7 @@ def validate_phone_number_with_country_code(phone_number: str, fieldname: str) -
 	finally:
 		if not valid_number:
 			frappe.throw(
-				error_message.format(frappe.bold(phone_number), frappe.bold(fieldname)),
+				error_message.format(frappe.bold(phone_number), frappe.bold(label or fieldname)),
 				title=error_title,
 				exc=frappe.InvalidPhoneNumberError,
 			)
@@ -834,14 +869,13 @@ def get_site_info():
 	users = frappe.get_all(
 		"User",
 		filters={"user_type": "System User", "name": ("not in", frappe.STANDARD_USERS)},
-		fields=["name", "enabled", "last_login", "last_active", "language", "time_zone"],
+		fields=["name", "email", "enabled", "last_login", "last_active", "language", "time_zone"],
 	)
 	system_managers = get_system_managers(only_name=True)
 	for u in users:
 		# tag system managers
 		u.is_system_manager = 1 if u.name in system_managers else 0
 		u.full_name = get_fullname(u.name)
-		u.email = u.name
 		del u["name"]
 
 	system_settings = frappe.db.get_singles_dict("System Settings")
@@ -1116,24 +1150,28 @@ def add_user_info(user: str | list[str] | set[str], user_info: dict[str, _UserIn
 	if isinstance(user, str):
 		user = [user]
 
-	missing_users = [u for u in user if u not in user_info]
+	missing_users = {u for u in user if u and u not in user_info}
 	if not missing_users:
 		return
 
 	missing_info = frappe.get_all(
 		"User",
-		{"name": ("in", missing_users)},
-		["full_name", "user_image", "name", "email", "time_zone"],
+		or_filters={"name": ("in", missing_users), "email": ("in", {u.lower() for u in missing_users})},
+		fields=["full_name", "user_image", "name", "email", "time_zone"],
 	)
 
-	for info in missing_info:
-		user_info.setdefault(info.name, frappe._dict()).update(
-			fullname=info.full_name or info.name,
-			image=info.user_image,
-			name=info.name,
-			email=info.email,
-			time_zone=info.time_zone,
-		)
+	# callers pass user IDs or emails; a key that is one user's ID and another's email is the ID
+	by_name = {info.name: info for info in missing_info}
+	by_email = {info.email: info for info in missing_info}
+	for key in missing_users:
+		if info := by_name.get(key) or by_email.get(key.lower()):
+			user_info.setdefault(key, frappe._dict()).update(
+				fullname=info.full_name or info.name,
+				image=info.user_image,
+				name=info.name,
+				email=info.email,
+				time_zone=info.time_zone,
+			)
 
 
 def is_git_url(url: str) -> bool:
