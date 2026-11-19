@@ -431,7 +431,7 @@ class Cell:
 			set_site_statement_timeout,
 			setup_cell_roles,
 		)
-		from frappe.database.postgres.tenancy import ensure_tenant_tables
+		from frappe.database.postgres.tenancy import ensure_site_schema_policies, ensure_tenant_tables
 
 		config = self.get_config()
 		frappe.init("", sites_path=self.sites_path)
@@ -450,6 +450,7 @@ class Cell:
 				set_site_statement_timeout(role)
 			frappe.db.sql(f'DROP TABLE IF EXISTS "{OLD_REGISTRY_TABLE}"')
 			ensure_tenant_tables()
+			ensure_site_schema_policies()
 			frappe.db.commit()
 			if directory := get_cell_directory(self.sites_path):
 				directory.sync()

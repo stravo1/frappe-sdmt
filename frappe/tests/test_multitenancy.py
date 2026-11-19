@@ -103,6 +103,12 @@ class TestCellIsolation(IntegrationTestCase):
 		self.assertFalse(frappe.db.sql("select name from `tabToDo` where description = 'other site secret'"))
 		self.assertRaises(frappe.DoesNotExistError, frappe.get_doc, "ToDo", name)
 
+	@skipUnless(uses_site_role(), "needs a site with its own role")
+	def test_an_index_finds_the_site_rows_through_the_tenant(self):
+		frappe.db.sql("SET LOCAL enable_seqscan TO off")
+		plan = frappe.db.sql('EXPLAIN SELECT description FROM "tabToDo" WHERE name = %s', ("x",), pluck=True)
+		self.assertRegex("\n".join(plan), r"Index Cond: \(+tenant\)::text")
+
 	def test_another_site_cannot_change_this_sites_rows(self):
 		todo = frappe.get_doc(doctype="ToDo", description="this site's row").insert()
 		frappe.db.commit()

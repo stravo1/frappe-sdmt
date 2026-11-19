@@ -17,7 +17,12 @@ TENANT_EXPRESSION = (
 # as a subquery the setting is read once for each query, not once for each row a scan filters
 POLICY_CONDITION = f"{TENANT_COLUMN} = (SELECT {OWNER_TENANT_EXPRESSION})"
 SITE_POLICY_NAME = "site_rows"
-SITE_POLICY_CONDITION = f"{TENANT_COLUMN} = (SELECT {TENANT_FUNCTION}(current_user))"
+# the function takes a name, so its result has collation C, which no tenant index can serve.
+# Written as Postgres prints it, so that a cell with an older condition gets this one.
+SITE_POLICY_CONDITION = (
+	f"(({TENANT_COLUMN})::text = ((( SELECT {TENANT_FUNCTION}(CURRENT_USER) AS site_tenant_for_role))::text "
+	'COLLATE "default"))'
+)
 # standard DocType rows are stored once for each app, with tenant '@<app>', and the sites of the cell read them
 META_TABLES = frozenset(
 	("tabDocType", "tabDocField", "tabDocPerm", "tabDocType Action", "tabDocType Link", "tabDocType State")
@@ -146,7 +151,13 @@ class TenantTable:
 			self.enable_meta_policies([owner, group])
 			return
 		self.ensure_policy(POLICY_NAME, [owner], POLICY_CONDITION, check=POLICY_CONDITION)
-		self.ensure_policy(SITE_POLICY_NAME, [group], SITE_POLICY_CONDITION, check=SITE_POLICY_CONDITION)
+		self.ensure_policy(
+			SITE_POLICY_NAME,
+			[group],
+			SITE_POLICY_CONDITION,
+			check=SITE_POLICY_CONDITION,
+			is_condition_printed=True,
+		)
 
 	def enable_meta_policies(self, roles: list[str]):
 		for name in set(self.get_policy_names()) - {META_POLICY_NAME}:
@@ -177,8 +188,11 @@ class TenantTable:
 		condition: str,
 		command: str = "ALL",
 		check: str | None = None,
+		is_condition_printed: bool = False,
 	):
-		if self.has_policy(name, roles):
+		"""`is_condition_printed`: `condition` is written as Postgres prints it, so a policy with another
+		condition is made again."""
+		if self.has_policy(name, roles, condition if is_condition_printed else None):
 			return
 		frappe.db.sql(f'DROP POLICY IF EXISTS "{name}" ON {self.quoted_name}')
 		frappe.db.sql(
@@ -220,13 +234,19 @@ class TenantTable:
 			)
 		)
 
-	def has_policy(self, name: str, roles: list[str] | None = None) -> bool:
-		policy_roles = frappe.db.sql(
-			"""SELECT ARRAY(SELECT rolname::text FROM pg_roles WHERE oid = ANY(polroles) ORDER BY rolname)
+	def has_policy(self, name: str, roles: list[str] | None = None, condition: str | None = None) -> bool:
+		policy = frappe.db.sql(
+			"""SELECT ARRAY(SELECT rolname::text FROM pg_roles WHERE oid = ANY(polroles) ORDER BY rolname),
+			pg_get_expr(polqual, polrelid)
 			FROM pg_policy WHERE polrelid = to_regclass(%s) AND polname = %s""",
 			(self.quoted_name, name),
 		)
-		return bool(policy_roles) and (roles is None or policy_roles[0][0] == sorted(roles))
+		if not policy:
+			return False
+		policy_roles, policy_condition = policy[0]
+		return (roles is None or policy_roles == sorted(roles)) and (
+			condition is None or policy_condition == condition
+		)
 
 	def get_constraints(self, kind: str) -> list[tuple[str, list[str]]]:
 		rows = frappe.db.sql(
@@ -356,6 +376,23 @@ def ensure_tenant_tables(table_names: list[str] | None = None):
 	ensure_meta_guard_function()
 	for table_name in table_names or frappe.db.get_tables(cached=False):
 		TenantTable(table_name).ensure()
+
+
+def ensure_site_schema_policies():
+	"""Bring the policies of the tables in every site schema up to date. ensure_tenant_tables sees only
+	the shared tables. The cell owner can change these tables: it is a member of each site role."""
+	search_path = frappe.db.sql("SHOW search_path")[0][0]
+	tables = frappe.db.sql(
+		"""SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname LIKE %s AND c.relkind IN ('r', 'p') ORDER BY n.nspname""",
+		(SITE_SCHEMA_PREFIX.replace("_", "\\_") + "%",),
+	)
+	try:
+		for schema, table_name in tables:
+			frappe.db.sql(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)).as_string())
+			TenantTable(table_name).enable_row_level_security()
+	finally:
+		frappe.db.sql(f"SET search_path TO {search_path}")
 
 
 def delete_tenant(tenant: str):
