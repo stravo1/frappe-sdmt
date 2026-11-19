@@ -155,8 +155,8 @@ class PostgresTable(DBTable):
 			)""",
 		)
 
-		self.create_indexes()
 		self.ensure_tenant_shape()
+		self.create_indexes()
 		frappe.db.commit()
 
 	@property

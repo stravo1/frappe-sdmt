@@ -80,7 +80,7 @@ class TenantTable:
 		self.add_custom_column()
 		self.prefix_primary_key()
 		self.prefix_unique_constraints()
-		self.prefix_unique_indexes()
+		self.prefix_indexes()
 		self.enable_row_level_security()
 
 	def add_tenant_column(self):
@@ -134,9 +134,9 @@ class TenantTable:
 					f'ADD CONSTRAINT "{name}" UNIQUE ({self.get_column_list(columns)})'
 				)
 
-	def prefix_unique_indexes(self):
-		"""Unique indexes that no constraint owns, such as the ones Frappe makes for unique fields."""
-		for name, definition, first_column in self.get_unique_indexes():
+	def prefix_indexes(self):
+		"""Btree indexes that no constraint owns, such as the ones Frappe makes for indexed or unique fields."""
+		for name, definition, first_column in self.get_indexes():
 			if first_column != TENANT_COLUMN:
 				frappe.db.sql(f'DROP INDEX "{name}"')
 				frappe.db.sql(INDEX_COLUMNS_PATTERN.sub(rf"\1{TENANT_COLUMN}, ", definition, count=1))
@@ -260,14 +260,15 @@ class TenantTable:
 		)
 		return [(name, list(columns)) for name, columns in rows]
 
-	def get_unique_indexes(self) -> list[tuple[str, str, str | None]]:
+	def get_indexes(self) -> list[tuple[str, str, str | None]]:
 		return frappe.db.sql(
 			"""SELECT ic.relname, pg_get_indexdef(i.indexrelid), a.attname
 			FROM pg_index i
 			JOIN pg_class ic ON ic.oid = i.indexrelid
+			JOIN pg_am am ON am.oid = ic.relam AND am.amname = 'btree'
 			LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
 			LEFT JOIN pg_constraint c ON c.conindid = i.indexrelid
-			WHERE i.indrelid = to_regclass(%s) AND i.indisunique AND c.oid IS NULL""",
+			WHERE i.indrelid = to_regclass(%s) AND c.oid IS NULL""",
 			(self.quoted_name,),
 		)
 

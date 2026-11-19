@@ -171,10 +171,12 @@ ON_CONFLICT_PATTERN = re.compile(
 	SKIP_DATA_TOKEN_REGEX + r"| (?P<conflict>\bON\s+CONFLICT\s*\()",
 	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
-# a unique key in a cell is unique for each site, so it starts with the tenant column
-UNIQUE_KEY_PATTERN = re.compile(
+# a unique key in a cell is unique for each site, and a btree index finds a site's rows first,
+# so both start with the tenant column. Other index methods have no operator class for it.
+TENANT_KEY_PATTERN = re.compile(
 	SKIP_DATA_TOKEN_REGEX
-	+ r"""| (?P<unique>(?:\bCREATE\s+UNIQUE\s+INDEX\b[^(;]*?|\bADD\s+CONSTRAINT\s+(?:"(?:[^"]|"")*"|\S+)\s+UNIQUE\s*)\()
+	+ r"""| (?P<key>(?:\bCREATE\s+(?:UNIQUE\s+)?INDEX\b(?:(?!\bUSING\b)[^(;])*?(?:\bUSING\s+btree\s*)?
+	| \bADD\s+CONSTRAINT\s+(?:"(?:[^"]|"")*"|\S+)\s+UNIQUE\s*)\()
 	(?!\s*"?tenant"?\s*[,)])""",
 	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
@@ -223,10 +225,10 @@ def _prefix_conflict_target(match: re.Match) -> str:
 	return f'{match.group("conflict")}"{TENANT_COLUMN}", '
 
 
-def _prefix_unique_key(match: re.Match) -> str:
+def _prefix_key(match: re.Match) -> str:
 	if (skipped := match.group("skip")) is not None:
 		return skipped
-	return f'{match.group("unique")}"{TENANT_COLUMN}", '
+	return f'{match.group("key")}"{TENANT_COLUMN}", '
 
 
 def _rewrite_mysql_syntax(match: re.Match) -> str:
@@ -761,7 +763,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 
 	def get_index_columns(self, table_name: str) -> dict[str, list[str]]:
 		"""Map each index on the table to its key columns, in order."""
-		return dict(
+		index_columns = dict(
 			self.sql(
 				"""
 				SELECT ic.relname, ARRAY(
@@ -779,6 +781,12 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 				(table_name, self.get_table_schema(table_name)),
 			)
 		)
+		if is_multitenant():
+			# the cell owns the tenant column, as in get_table_columns_description
+			return {
+				name: [c for c in columns if c != TENANT_COLUMN] for name, columns in index_columns.items()
+			}
+		return index_columns
 
 	def describe(self, doctype: str) -> list | tuple:
 		return self.sql(
@@ -895,8 +903,8 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		``Constraint_name`` is set when a primary key or unique constraint owns the index.
 		"""
 		key_condition = "i.indnkeyatts = 1 AND a.attnum = i.indkey[0]"
-		if unique and is_multitenant():
-			# in a cell a unique index on a field ends up as (tenant, field). Until the table is
+		if is_multitenant():
+			# in a cell an index on a field ends up as (tenant, field). Until the table is
 			# brought into that shape, at the end of the same create or alter, it is still (field).
 			tenant_attnum = (
 				f"(SELECT attnum FROM pg_attribute WHERE attrelid = tc.oid AND attname = '{TENANT_COLUMN}')"
@@ -1335,8 +1343,8 @@ def _modify_query(query: str, multitenant: bool) -> str:
 	query = FROM_TAB_PATTERN.sub(r'from "tab\1"', query)
 	if multitenant:
 		query = ON_CONFLICT_PATTERN.sub(_prefix_conflict_target, query)
-		if "unique" in query.lower():
-			query = UNIQUE_KEY_PATTERN.sub(_prefix_unique_key, query)
+		if "unique" in (lowered := query.lower()) or "index" in lowered:
+			query = TENANT_KEY_PATTERN.sub(_prefix_key, query)
 	return query
 
 

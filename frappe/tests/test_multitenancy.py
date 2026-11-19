@@ -375,7 +375,7 @@ class TestCellIsolation(IntegrationTestCase):
 		self.assertFalse(frappe.db.table_exists(doctype.name))
 		self.assertEqual(frappe.db.get_tables(), frappe.db.get_site_tables(cached=False))
 
-	def test_unique_keys_start_with_the_tenant_column(self):
+	def test_keys_and_btree_indexes_start_with_the_tenant_column(self):
 		for query, expected in (
 			(
 				'ALTER TABLE "tabDock" ADD CONSTRAINT "a key" UNIQUE ("app")',
@@ -393,14 +393,27 @@ class TestCellIsolation(IntegrationTestCase):
 				'CREATE TABLE "tabNew" (name varchar(140) UNIQUE)',
 				'CREATE TABLE "tabNew" (name varchar(140) UNIQUE)',
 			),
+			(
+				'CREATE INDEX IF NOT EXISTS "k" ON "tabDock"("app")',
+				'CREATE INDEX IF NOT EXISTS "k" ON "tabDock"("tenant", "app")',
+			),
+			(
+				'CREATE INDEX "k" ON "tabDock" USING btree ("app", "dock")',
+				'CREATE INDEX "k" ON "tabDock" USING btree ("tenant", "app", "dock")',
+			),
+			(
+				'CREATE INDEX "k" ON "tabDock" USING gin ("app" gin_trgm_ops)',
+				'CREATE INDEX "k" ON "tabDock" USING gin ("app" gin_trgm_ops)',
+			),
 		):
 			with self.subTest(query=query):
 				self.assertEqual(modify_query(query), expected)
 
 		without_tenant = frappe.db.sql(
 			"""SELECT pg_get_indexdef(x.indexrelid) FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid
+			JOIN pg_am am ON am.oid = (SELECT relam FROM pg_class WHERE oid = x.indexrelid)
 			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = x.indkey[0]
-			WHERE x.indisunique AND c.relnamespace = 'public'::regnamespace AND c.relname LIKE 'tab%%'
+			WHERE am.amname = 'btree' AND c.relnamespace = 'public'::regnamespace AND c.relname LIKE 'tab%%'
 			AND a.attname <> 'tenant'""",
 			pluck=True,
 		)
