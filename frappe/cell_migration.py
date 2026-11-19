@@ -155,6 +155,7 @@ def sync_cell_schema(sites_path: str, site: str, apps: list[str]) -> str:
 
 
 def sync_doctypes(sites_path: str, site: str, apps: list[str]):
+	from frappe.database.postgres.schema import convert_json_columns
 	from frappe.model.sync import sync_for
 	from frappe.modules.patch_handler import _patch_mode
 
@@ -167,6 +168,7 @@ def sync_doctypes(sites_path: str, site: str, apps: list[str]):
 			_patch_mode(True)
 			for app in apps:
 				sync_for(app, doctypes_only=True)
+			convert_json_columns(frappe.db.db_schema)
 			_patch_mode(False)
 		frappe.clear_cache()
 	finally:

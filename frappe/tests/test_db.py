@@ -3,6 +3,7 @@
 
 import datetime
 import gc
+import json
 import sqlite3
 import tempfile
 import weakref
@@ -2547,6 +2548,21 @@ class TestDDLCommandsPost(IntegrationTestCase):
 			frappe.db.add_index(self.test_table_name, ['id") ; DROP TABLE x --'])
 		with self.assertRaises(frappe.ValidationError):
 			frappe.db.add_index(self.test_table_name, ["id"], include=['content") ; DROP TABLE x --'])
+
+	def test_a_json_field_is_stored_as_jsonb(self) -> None:
+		from frappe.core.doctype.doctype.test_doctype import new_doctype
+
+		doctype = new_doctype(fields=[{"fieldname": "settings", "fieldtype": "JSON"}]).insert()
+		column_type = frappe.db.sql(
+			"""SELECT format_type(atttypid, NULL) FROM pg_attribute
+			WHERE attrelid = to_regclass(%s) AND attname = 'settings'""",
+			(f'"tab{doctype.name}"',),
+		)
+		self.assertEqual(column_type[0][0], "jsonb")
+
+		doc = frappe.get_doc(doctype=doctype.name, settings={"b": 1, "a": [1, 2]}).insert()
+		saved = frappe.db.get_value(doctype.name, doc.name, "settings")
+		self.assertEqual(json.loads(saved), {"a": [1, 2], "b": 1})
 
 	def test_json_columns_return_strings(self) -> None:
 		# Regression: psycopg auto-parses json/jsonb into python objects, but frappe models JSON

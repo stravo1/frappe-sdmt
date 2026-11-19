@@ -1,6 +1,8 @@
 import hashlib
 import re
 
+from psycopg import sql
+
 import frappe
 from frappe import _
 from frappe.cell import is_multitenant
@@ -75,13 +77,38 @@ USING_CASTS = {
 	"date": "date",
 	"timestamp": "timestamp",
 	"time": "time",
-	"json": "json",
+	"jsonb": "jsonb",
 	"uuid": "uuid",
 	"decimal": "numeric",
 	"smallint": "numeric::smallint",
 	"int": "numeric::int",
 	"bigint": "numeric::bigint",
 }
+
+
+def convert_json_columns(schema: str):
+	"""Change the json columns of the schema's tables to jsonb, the type of a JSON field. A DocType's
+	sync changes its columns only when its file changes."""
+	tables = frappe.db.sql(
+		"""SELECT c.relname, array_agg(a.attname::text ORDER BY a.attnum)
+		FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+		WHERE c.relnamespace = to_regnamespace(%s) AND c.relkind IN ('r', 'p')
+		AND a.atttypid = 'json'::regtype AND NOT a.attisdropped
+		GROUP BY c.relname""",
+		(schema,),
+	)
+	for table, columns in tables:
+		frappe.db.sql(
+			sql.SQL("ALTER TABLE {} {}")
+			.format(
+				sql.Identifier(schema, table),
+				sql.SQL(", ").join(
+					sql.SQL("ALTER COLUMN {0} TYPE jsonb USING {0}::jsonb").format(sql.Identifier(column))
+					for column in columns
+				),
+			)
+			.as_string()
+		)
 
 
 def get_using_clause(column: DbColumn, column_type: str) -> str:
