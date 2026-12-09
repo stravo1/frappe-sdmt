@@ -80,7 +80,7 @@ from frappe.utils import (
 )
 from frappe.utils.data import get_absolute_url, get_datetime, get_timedelta, getdate
 from frappe.utils.defaults import get_not_null_defaults
-from frappe.utils.html_utils import has_html_tags, unescape_html
+from frappe.utils.html_utils import escape_unfinished_tags, has_html_tags, unescape_html
 
 if TYPE_CHECKING:
 	from typing import Self
@@ -1193,6 +1193,8 @@ class Document(_DocumentBase):
 
 		if self._action != "cancel":
 			self._validate()
+		else:
+			self.set_workflow_state_on_cancel()
 
 		if self._action == "update_after_submit":
 			self.validate_update_after_submit()
@@ -1390,13 +1392,18 @@ class Document(_DocumentBase):
 
 	def set_user_and_timestamp(self):
 		self._original_modified = self.modified
-		self.modified = now()
-		self.modified_by = frappe.session.user
+		keep = self.flags.keep_user_and_timestamp
+		if not (keep and self.modified):
+			self.modified = now()
+			self.modified_by = frappe.session.user
 
 		# We'd probably want the creation and owner to be set via API
 		# or Data import at some point, that'd have to be handled here
 		if self.is_new() and not (
-			frappe.flags.in_install or frappe.flags.in_patch or frappe.flags.in_migrate
+			frappe.flags.in_install
+			or frappe.flags.in_patch
+			or frappe.flags.in_migrate
+			or (keep and self.creation)
 		):
 			self.creation = self.modified
 			self.owner = self.modified_by
@@ -1442,7 +1449,7 @@ class Document(_DocumentBase):
 			d._validate_code_fields()
 			d._sync_autoname_field()
 			d._extract_images_from_text_editor()
-			d._sanitize_content()
+			d._sanitize_content(getattr(self, "_action", None))
 			d._save_passwords()
 			d._validate_length()
 		if self.is_new():
@@ -1533,6 +1540,16 @@ class Document(_DocumentBase):
 			validate_workflow(self)
 			if self._action != "save":
 				set_workflow_state_on_action(self, workflow, self._action)
+
+	def set_workflow_state_on_cancel(self):
+		from frappe.model.workflow import set_workflow_state_on_action, validate_docstatus_change
+
+		if workflow := self.meta.get_workflow(self):
+			workflow_doc = frappe.get_cached_doc("Workflow", workflow)
+			state_field = workflow_doc.workflow_state_field
+			if self.get(state_field) == self._doc_before_save.get(state_field):
+				validate_docstatus_change(self, workflow_doc)
+			set_workflow_state_on_action(self, workflow, "cancel")
 
 	def validate_set_only_once(self):
 		"""Validate that fields are not changed if not in insert"""
@@ -1773,9 +1790,9 @@ class Document(_DocumentBase):
 		original_modified = get_datetime(self._original_modified) if self._original_modified else None
 		if previous_modified != original_modified:
 			frappe.msgprint(
-				_(f"Error: {self.name} ({self.doctype}) has been modified after you have opened it")
-				+ (f" ({previous.modified}, {self.modified}). ")
-				+ _("Please refresh to get the latest document."),
+				_(
+					"Error: {0} ({1}) has been modified after you have opened it. Please refresh to get the latest document."
+				).format(self.name, self.doctype),
 				raise_exception=frappe.TimestampMismatchError,
 			)
 
@@ -1812,7 +1829,7 @@ class Document(_DocumentBase):
 						frappe.DocstatusTransitionError,
 					)
 				self._action = "submit"
-				self.check_permission("submit")
+				self._check_transition_permission("submit")
 			elif to_docstatus.is_cancelled():
 				raise frappe.DocstatusTransitionError(
 					_("Cannot change docstatus from 0 (Draft) to 2 (Cancelled)")
@@ -1823,10 +1840,10 @@ class Document(_DocumentBase):
 		elif from_docstatus == DocStatus.SUBMITTED:
 			if to_docstatus.is_submitted():
 				self._action = "update_after_submit"
-				self.check_permission("submit")
+				self._check_transition_permission("submit")
 			elif to_docstatus.is_cancelled():
 				self._action = "cancel"
-				self.check_permission("cancel")
+				self._check_transition_permission("cancel")
 			elif to_docstatus.is_draft():
 				raise frappe.DocstatusTransitionError(
 					_("Cannot change docstatus from 1 (Submitted) to 0 (Draft)")
@@ -1836,6 +1853,11 @@ class Document(_DocumentBase):
 
 		elif from_docstatus == DocStatus.CANCELLED:
 			raise frappe.ValidationError(_("Cannot edit cancelled document"))
+
+	def _check_transition_permission(self, permtype):
+		self.check_permission(permtype)
+		if (doc_before_save := self.get_doc_before_save()) and not self.flags.ignore_permissions:
+			frappe.has_permission(self.doctype, permtype, doc_before_save, throw=True)
 
 	def set_parent_in_children(self):
 		"""Updates `parent` and `parenttype` property in all children."""
@@ -2186,7 +2208,8 @@ class Document(_DocumentBase):
 		if not self.docstatus.is_draft():
 			raise frappe.ValidationError(_("Only draft documents can be discarded"), self.docstatus)
 
-		self.check_permission("write")
+		if not self.flags.ignore_permissions:
+			frappe.has_permission(self.doctype, "write", self.name, throw=True)
 
 		self.run_method("before_discard")
 		self.db_set("docstatus", DocStatus.CANCELLED)
@@ -2196,6 +2219,8 @@ class Document(_DocumentBase):
 	@frappe.whitelist()
 	def rename(self, name: str | int, merge: bool = False, force: bool = False, validate_rename: bool = True):
 		"""Rename the document to `name`. This transforms the current object."""
+		if not self.flags.ignore_permissions:
+			frappe.has_permission(self.doctype, "write", self.name, throw=True)
 		return self._rename(name=name, merge=merge, force=force)
 
 	def delete(self, ignore_permissions=False, force=False, *, delete_permanently=False):
@@ -2580,7 +2605,7 @@ class Document(_DocumentBase):
 			{
 				"doctype": "Comment",
 				"comment_type": comment_type,
-				"comment_email": comment_email or frappe.utils.get_email_address(),
+				"comment_email": comment_email,
 				"comment_by": comment_by,
 				"reference_doctype": self.doctype,
 				"reference_name": self.name,
@@ -2710,6 +2735,8 @@ class Document(_DocumentBase):
 		enqueue_after_commit = kwargs.pop("enqueue_after_commit", None)
 		if enqueue_after_commit is None:
 			enqueue_after_commit = True
+		if enqueue_after_commit:
+			frappe.db.after_rollback.add(self.unlock)
 
 		return enqueue(
 			"frappe.model.document.execute_action",
@@ -2789,11 +2816,13 @@ class Document(_DocumentBase):
 
 		return set(assigned_users)
 
-	def add_tag(self, tag):
-		"""Add a Tag to this document"""
+	def add_tag(self, tag, color: str | None = None, app: str | None = None):
+		"""Add a Tag to this document, for `app`, else the app this DocType belongs to"""
 		from frappe.desk.doctype.tag.tag import DocTags
 
-		DocTags(self.doctype).add(self.name, tag)
+		if not app:
+			app = frappe.get_cached_value("Module Def", frappe.get_meta(self.doctype).module, "app_name")
+		DocTags(self.doctype).add(self.name, tag, app=app, color=color)
 
 	def remove_tag(self, tag):
 		"""Remove a Tag to this document"""
@@ -2818,7 +2847,10 @@ class Document(_DocumentBase):
 
 		from frappe.deferred_insert import deferred_insert
 
+		creation, owner = self.creation, self.owner
 		self.set_user_and_timestamp()
+		self.creation = creation or self.modified
+		self.owner = owner or self.modified_by
 
 		doc = self.get_valid_dict(convert_dates_to_str=True, ignore_virtual=True)
 		deferred_insert(doctype=self.doctype, records=doc)
@@ -3095,11 +3127,11 @@ class Document(_DocumentBase):
 		return self.meta.get_table_fields(include_computed=include_computed)
 
 	def _evaluate_virtual_field_options(self, options):
-		from frappe.utils.safe_exec import get_safe_globals
+		from frappe.utils.safe_exec import expression_safe_globals
 
 		return frappe.safe_eval(
 			code=options,
-			eval_globals=get_safe_globals(),
+			eval_globals=expression_safe_globals(),
 			eval_locals={"doc": self},
 		)
 
@@ -3167,6 +3199,15 @@ class Document(_DocumentBase):
 					getattr(df, "unique", False) and cstr(value).strip() == ""
 				):
 					value = None
+
+				elif (
+					convert_dates_to_str
+					and fieldtype in ("Datetime", "Date")
+					and isinstance(value, str)
+					and frappe.db.db_type == "sqlite"
+				):
+					# SQLite keeps the text as given; the other databases cast it to the column's type
+					value = get_datetime(value) if fieldtype == "Datetime" else getdate(value)
 
 			if convert_dates_to_str and isinstance(value, DatetimeTypes):
 				value = str(value)
@@ -3318,6 +3359,10 @@ class Document(_DocumentBase):
 			None,
 		)
 
+	def _has_hash_name(self):
+		"""Whether the name was generated by the `hash` rule, so a collision can be retried with a new one."""
+		return self.meta.autoname == "hash" and bool(self.flags.name_from_hash)
+
 	def _handle_hash_conflict(self):
 		"""Regenerate hash name in case of collisions"""
 		self.flags.retry_count = (self.flags.retry_count or 0) + 1
@@ -3345,11 +3390,11 @@ class Document(_DocumentBase):
 		# On postgres we can't implcitly ignore PK collision
 		# So instruct pg to ignore `name` field conflicts
 		if (
-			(ignore_if_duplicate or self.meta.autoname == "hash")
+			(ignore_if_duplicate or self._has_hash_name())
 			and frappe.db.db_type == "postgres"
 			and (self.flags.retry_count or 0) < 5
 		):
-			if self.meta.autoname == "hash":
+			if self._has_hash_name():
 				# A hash name that collides has to be regenerated, so only `name` may be skipped.
 				conflict_handler = "on conflict (name) do nothing"
 				returning = "RETURNING name"
@@ -3387,12 +3432,12 @@ class Document(_DocumentBase):
 				list(d.values()),
 			)
 			if (
-				frappe.db.db_type == "postgres" and self.meta.autoname == "hash" and not name
+				frappe.db.db_type == "postgres" and self._has_hash_name() and not name
 			):  # To avoid a transaction block, we regen in try (pg specific)
 				return self._handle_hash_conflict()
 		except Exception as e:
 			if frappe.db.is_primary_key_violation(e):
-				if self.meta.autoname == "hash":
+				if self._has_hash_name():
 					# hash collision? try again
 					return self._handle_hash_conflict()
 
@@ -3952,13 +3997,15 @@ class Document(_DocumentBase):
 						title=_("Cannot Update After Submit"),
 					)
 
-	def _sanitize_content(self):
+	def _sanitize_content(self, action=None):
 		"""Sanitize HTML and Email in field values. Used to prevent XSS.
 
 		- Ignore if 'Ignore XSS Filter' is checked or fieldtype is 'Code'
 		"""
 		if frappe.flags.in_install:
 			return
+
+		action = action or getattr(self, "_action", None)
 
 		for fieldname, value in self.get_valid_dict(ignore_virtual=True).items():
 			if not value or not isinstance(value, str):
@@ -3981,14 +4028,17 @@ class Document(_DocumentBase):
 				df.get("ignore_xss_filter")
 				or (df.get("fieldtype") in ("Data", "Small Text", "Text") and df.get("options") == "Email")
 				or df.get("fieldtype") in ("Attach", "Attach Image", "Barcode", "Code", "JSON")
-				# cancelled and submit but not update after submit should be ignored
 				or self.docstatus.is_cancelled()
-				or (self.docstatus.is_submitted() and not df.get("allow_on_submit"))
+				# fields locked after submit can't change, so leave them as stored
+				or (action == "update_after_submit" and not df.get("allow_on_submit") and not self.is_new())
 			):
 				continue
 
-			else:
+			elif has_html_tags(value):
 				sanitized_value = sanitize_html(value, linkify=df and df.fieldtype == "Text Editor")
+
+			elif df and df.fieldtype in ("Text Editor", "HTML Editor", "Markdown Editor"):
+				sanitized_value = escape_unfinished_tags(value)
 
 			self.set(fieldname, sanitized_value)
 

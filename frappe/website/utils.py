@@ -82,7 +82,7 @@ def get_comment_list(doctype, name):
 				"name",
 				"creation",
 				"owner",
-				"owner as comment_email",
+				"sender as comment_email",
 				"sender_full_name as comment_by",
 				"content",
 				"recipients",
@@ -247,6 +247,20 @@ def cleanup_page_name(title: str) -> str:
 	# replace repeating hyphens
 	name = CLEANUP_PATTERN_3.sub(r"\1", name)
 	return name[:140]
+
+
+def validate_breadcrumbs(breadcrumbs):
+	if not breadcrumbs:
+		return
+	try:
+		parents = frappe.safe_eval(breadcrumbs, {"_": frappe._})
+	except Exception:
+		parents = None
+	if not isinstance(parents, list) or not all(isinstance(parent, dict) for parent in parents):
+		frappe.throw(
+			frappe._('Breadcrumbs must be a list like [{"label": "Jobs", "route": "jobs"}]'),
+			title=frappe._("Invalid Breadcrumbs"),
+		)
 
 
 def abs_url(path):

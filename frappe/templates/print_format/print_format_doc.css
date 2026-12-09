@@ -61,6 +61,11 @@
 	color: inherit;
 }
 
+.print-format-doc pre,
+.print-format-doc pre code {
+	word-break: break-word;
+}
+
 /* Left-right (section-level): label shrinks to content width, value takes the rest */
 .print-format-doc .field.left-right,
 .print-format-doc .field.field-inline {
@@ -541,6 +546,12 @@ body.print-format-doc .letter-head,
 .print-format-doc .print-barcode img,
 .print-format-doc .custom-html img {
 	max-width: 100%;
+}
+
+.print-format-doc .field .value img,
+.print-format-doc .child-table td img {
+	max-width: 100%;
+	height: auto;
 }
 
 .print-format-doc .field[data-fieldtype="Rating"] .rating-star {

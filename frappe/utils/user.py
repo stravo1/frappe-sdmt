@@ -152,7 +152,7 @@ class UserPermissions:
 						self.can_read.append(dt)
 						if dtp["module"] not in self.permitted_modules:
 							self.permitted_modules.append(dtp["module"])
-			if p.get("submit"):
+			if p.get("submit") and frappe.get_meta(dt).is_submittable:
 				self.can_submit.append(dt)
 
 			if p.get("cancel"):
@@ -394,7 +394,6 @@ def add_system_manager(
 	user = frappe.new_doc("User")
 	user.update(
 		{
-			"name": email,
 			"email": email,
 			"enabled": 1,
 			"first_name": first_name or email,
