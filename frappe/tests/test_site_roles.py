@@ -44,6 +44,7 @@ from frappe.installer import drop_cell_site
 from frappe.middlewares import StaticDataMiddleware
 from frappe.tests import IntegrationTestCase
 from frappe.tests.test_multitenancy import connect_to_cell, get_other_site_of_cell
+from frappe.utils import get_user_by_email
 from frappe.utils.scheduler import NEXT_EVENT_LIMIT, get_due_sites, get_seconds_to_next_event
 
 
@@ -83,7 +84,7 @@ class TestSiteRoles(IntegrationTestCase):
 		)
 		self.addCleanup(self.other.execute, 'DELETE FROM "tabToDo" WHERE name = %s', (self.other_name,))
 		frappe.get_doc(doctype="ToDo", name=self.own_name, description="allowed").db_insert()
-		user = frappe.get_doc("User", "test@example.com")
+		user = frappe.get_doc("User", get_user_by_email("test@example.com"))
 		user.add_roles("System Manager", "Script Manager")
 		frappe.db.commit()
 		self.addCleanup(self.remove_own_row)
