@@ -205,7 +205,12 @@ def sync_site_rows_of_shared_meta(app_name):
 				"DocPerm", filters={"parent": ("in", [d.name for d in doctypes])}, pluck="role", distinct=True
 			)
 		)
+		# a DocType whose schema file is gone is an orphan, and its module may be gone with it: the migrate's
+		# remove_orphan_doctypes deletes it later
+		known_doctypes = create_entity_file_map(["DocType"])["DocType"]
 		for doctype in doctypes:
+			if doctype.name not in known_doctypes:
+				continue
 			if on_doctype_update := getattr(
 				load_doctype_module(doctype.name, doctype.module), "on_doctype_update", None
 			):
@@ -273,6 +278,10 @@ def remove_orphan_doctypes():
 	# exists is expensive and can fail for unrelated reasons.
 	known_doctypes = create_entity_file_map(["DocType"])["DocType"]
 	orphan_doctypes = [doctype for doctype in doctype_names if doctype not in known_doctypes]
+	if frappe.flags.in_cell_migration:
+		# Every site of the cell reads the shared ones, and sites that delete the same rows at once
+		# deadlock: CellMigration deletes them once, after every site migrated.
+		orphan_doctypes = [doctype for doctype in orphan_doctypes if not get_doctype_shared_meta_app(doctype)]
 
 	if not orphan_doctypes:
 		return
