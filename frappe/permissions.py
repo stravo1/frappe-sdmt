@@ -7,9 +7,10 @@ import frappe
 import frappe.share
 from frappe import _, msgprint
 from frappe.app_state import is_module_disabled
+from frappe.core.doctype.custom_docperm.custom_docperm import update_custom_docperm
 from frappe.core.doctype.permission_type.permission_type import get_doctype_ptype_map
 from frappe.query_builder import DocType
-from frappe.utils import cint, cstr
+from frappe.utils import cint, cstr, get_user_display_id
 
 std_rights = (
 	"select",
@@ -153,7 +154,9 @@ def has_permission(
 				"Permission check failed from role permission system. Check if user's role grant them permission to the document."
 			)
 			if not frappe.flags.get("has_permission_check_logs"):
-				msg = _("User {0} does not have access to this document").format(frappe.bold(user))
+				msg = _("User {0} does not have access to this document").format(
+					frappe.bold(get_user_display_id(user))
+				)
 				if meta.issingle:
 					msg += f": {_(doc.doctype)}"
 				elif has_permission(doc.doctype, print_logs=False):
@@ -179,7 +182,7 @@ def has_permission(
 		if not perm:
 			push_perm_check_log(
 				_("User {0} does not have doctype access via role permission for document {1}").format(
-					frappe.bold(user), frappe.bold(_(doctype))
+					frappe.bold(get_user_display_id(user)), frappe.bold(_(doctype))
 				),
 				debug=debug,
 			)
@@ -352,6 +355,25 @@ def get_role_permissions(doctype_meta, user=None, is_owner=None, debug=False):
 	return frappe.local.role_permissions[cache_key]
 
 
+def requires_owner_constraint(role_permissions) -> bool | None:
+	"""Return True if "select" or "read" isn't available without being creator."""
+	if not role_permissions.get("has_if_owner_enabled"):
+		return
+
+	if_owner_perms = role_permissions.get("if_owner")
+	if not if_owner_perms:
+		return
+
+	# has select or read without if owner, no need for constraint
+	for perm_type in ("select", "read"):
+		if role_permissions.get(perm_type) and perm_type not in if_owner_perms:
+			return
+
+	# not checking if either select or read if present in if_owner_perms
+	# because either of those is required to perform a query
+	return True
+
+
 def get_user_permissions(user):
 	from frappe.core.doctype.user_permission.user_permission import get_user_permissions
 
@@ -423,29 +445,20 @@ def has_user_permission(doc, user=None, debug=False, *, ptype=None, strict=True)
 	# STEP 2: ---------------------------------
 	# check user permissions in all link fields
 
-	def check_user_permission_on_link_fields(d):
-		# check user permissions for all the link fields of the given
-		# document object d
+	@functools.cache
+	def get_allowed_docs(link_doctype):
+		return set(get_allowed_docs_for_doctype(user_permissions[link_doctype], doctype))
+
+	def check_user_permission_on_link_fields(d, link_fields):
+		# check user permissions for the given link fields of the document object d
 		#
 		# called for both parent and child records
-
-		meta = frappe.get_meta(d.doctype)
-
-		# check all link fields for user permissions
-		for field in meta.get_link_fields():
-			if field.ignore_user_permissions:
-				continue
-
+		for field in link_fields:
 			# empty value, do you still want to apply user permissions?
 			if not d.get(field.fieldname) and not apply_strict_user_permissions:
 				continue
 
-			if field.options not in user_permissions:
-				continue
-
-			# get the list of all allowed values for this link
-			allowed_docs = get_allowed_docs_for_doctype(user_permissions.get(field.options, []), doctype)
-
+			allowed_docs = get_allowed_docs(field.options)
 			if allowed_docs and str(d.get(field.fieldname)) not in allowed_docs:
 				# restricted for this link field, and no matching values found
 				# make the right message and exit
@@ -455,7 +468,7 @@ def has_user_permission(doc, user=None, debug=False, *, ptype=None, strict=True)
 					msg = _(
 						"You are not allowed to access this {0} record because it is linked to {1} '{2}' in row {3}, field {4}"
 					).format(
-						_(meta.name),
+						_(d.doctype),
 						_(field.options),
 						d.get(field.fieldname) or _("empty"),
 						d.idx,
@@ -466,7 +479,7 @@ def has_user_permission(doc, user=None, debug=False, *, ptype=None, strict=True)
 					msg = _(
 						"You are not allowed to access this {0} record because it is linked to {1} '{2}' in field {3}"
 					).format(
-						_(meta.name),
+						_(d.doctype),
 						_(field.options),
 						d.get(field.fieldname) or _("empty"),
 						_(field.label, context=field.parent) if field.label else field.fieldname,
@@ -478,14 +491,30 @@ def has_user_permission(doc, user=None, debug=False, *, ptype=None, strict=True)
 
 		return True
 
-	if not check_user_permission_on_link_fields(doc):
+	if not check_user_permission_on_link_fields(
+		doc, get_user_permission_link_fields(doc.meta, user_permissions)
+	):
 		return False
 
-	for d in doc.get_all_children(include_computed=True):
-		if not check_user_permission_on_link_fields(d):
-			return False
+	for table_field in doc.meta.get_table_fields(include_computed=True):
+		link_fields = get_user_permission_link_fields(frappe.get_meta(table_field.options), user_permissions)
+		if not any(get_allowed_docs(field.options) for field in link_fields):
+			continue
+
+		for d in doc.get(table_field.fieldname) or []:
+			if not check_user_permission_on_link_fields(d, link_fields):
+				return False
 
 	return True
+
+
+def get_user_permission_link_fields(meta, user_permissions):
+	"""Return the Link fields of `meta` that point at a DocType the user has User Permissions on."""
+	return [
+		field
+		for field in meta.get_link_fields()
+		if not field.ignore_user_permissions and field.options in user_permissions
+	]
 
 
 def has_controller_permissions(doc, ptype, user=None, debug=False) -> bool:
@@ -759,6 +788,104 @@ def copy_perms(parent):
 		custom_perm = frappe.new_doc("Custom DocPerm")
 		custom_perm.update(d)
 		custom_perm.insert(ignore_permissions=True)
+
+
+def get_rule_key(rule):
+	return (rule.get("role"), cint(rule.get("permlevel")), cint(rule.get("if_owner")))
+
+
+def is_sync_tombstone(rule):
+	return bool(cint(rule.get("deleted")) and cint(rule.get("sync_to_custom_permissions")))
+
+
+def sync_custom_perms_with_standard(doctype, standard_perms_before, standard_perms_after, removed_perms):
+	"""Apply the app's changes to rules ticked "Sync to Custom Permissions" to the DocType's Custom DocPerm rows.
+
+	Each rule is compared with `standard_perms_before`, the standard rules the site had before this
+	migrate, so a change is applied only once. `removed_perms` are the synced deletes.
+	"""
+	standard_rule_keys = set()
+	synced_perms = []
+	for standard_perm in standard_perms_after:
+		standard_rule_keys.add(get_rule_key(standard_perm))
+		if cint(standard_perm.get("sync_to_custom_permissions")):
+			synced_perms.append(standard_perm)
+
+	if not synced_perms and not removed_perms:
+		return
+
+	custom_perms_by_key = {}
+	for custom_perm in frappe.get_all("Custom DocPerm", filters={"parent": doctype}, fields="*"):
+		custom_perms_by_key[get_rule_key(custom_perm)] = custom_perm
+
+	if not custom_perms_by_key:
+		return
+
+	standard_perms_before_by_key = {}
+	for standard_perm in standard_perms_before:
+		standard_perms_before_by_key[get_rule_key(standard_perm)] = standard_perm
+
+	permission_types = (*get_rights(doctype), "mask")
+
+	for standard_perm in synced_perms:
+		rule_key = get_rule_key(standard_perm)
+		standard_perm_before = standard_perms_before_by_key.get(rule_key)
+		custom_perm = custom_perms_by_key.get(rule_key)
+		if standard_perm_before and custom_perm:
+			_apply_changed_permissions(custom_perm, standard_perm_before, standard_perm, permission_types)
+		elif not standard_perm_before and not custom_perm:
+			_copy_standard_perm_to_custom(doctype, standard_perm, permission_types)
+
+	for removed_perm in removed_perms:
+		rule_key = get_rule_key(removed_perm)
+		if rule_key in standard_rule_keys or rule_key not in standard_perms_before_by_key:
+			continue
+
+		custom_perm = custom_perms_by_key.pop(rule_key, None)
+		if custom_perm:
+			_remove_custom_perm(custom_perm, custom_perms_by_key.values(), permission_types)
+
+
+def _apply_changed_permissions(custom_perm, standard_perm_before, standard_perm, permission_types):
+	changed_permissions = {}
+	for permission_type in permission_types:
+		new_value = cint(standard_perm.get(permission_type))
+		if new_value != cint(standard_perm_before.get(permission_type)):
+			changed_permissions[permission_type] = new_value
+
+	if changed_permissions:
+		update_custom_docperm(custom_perm.name, changed_permissions)
+
+
+def _copy_standard_perm_to_custom(doctype, standard_perm, permission_types):
+	permission_values = {}
+	for permission_type in permission_types:
+		permission_values[permission_type] = cint(standard_perm.get(permission_type))
+
+	new_custom_perm = frappe.new_doc("Custom DocPerm")
+	new_custom_perm.update(
+		{
+			"parent": doctype,
+			"parenttype": "DocType",
+			"parentfield": "permissions",
+			"role": standard_perm.get("role"),
+			"permlevel": cint(standard_perm.get("permlevel")),
+			"if_owner": cint(standard_perm.get("if_owner")),
+			**permission_values,
+		}
+	)
+	new_custom_perm.insert(ignore_permissions=True)
+
+
+def _remove_custom_perm(custom_perm, other_custom_perms, permission_types):
+	# Deleting the last row the site reads would switch the DocType back to its standard rules.
+	# Rows of a disabled app are not read.
+	other_visible_perms = [perm for perm in other_custom_perms if not cint(perm.get("is_app_disabled"))]
+	if not other_visible_perms:
+		update_custom_docperm(custom_perm.name, dict.fromkeys(permission_types, 0))
+		return
+
+	frappe.delete_doc("Custom DocPerm", custom_perm.name, ignore_permissions=True, force=True)
 
 
 def reset_perms(doctype):

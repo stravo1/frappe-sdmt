@@ -15,30 +15,38 @@ for (const name of [
 ])
 	globalThis[name] = dom.window[name];
 const { createApp, nextTick, reactive } = await import("vue");
-const { dialog, loadComponent, toast, transport } = await import("./helpers/components.js");
-const DocPanel = await loadComponent("settings/DocPanel.vue");
-const DocForm = await loadComponent("settings/DocForm.vue");
-const FieldControl = await loadComponent("settings/FieldControl.vue");
-const { SPECS, newDoc } = await import("../src/settings/specs.js");
+const { dialog, loadComponent, loadModule, toast, transport } = await import(
+	"./helpers/components.js"
+);
+const DocPanel = await loadComponent("@framework/ui/components/FlowSettings/DocPanel.vue");
+const DocForm = await loadComponent("@framework/ui/components/FlowSettings/DocForm.vue");
+const FieldControl = await loadComponent("@framework/ui/components/FlowSettings/FieldControl.vue");
+const { getSpecs, newDoc } = await loadModule("@framework/ui/components/FlowSettings/specs.ts");
 
 const changes = [];
 const renames = [];
 const newRecords = new Set(); // the tabs asked to open on a blank record, each taken once
-function mount(t, component, props, { can = () => true } = {}) {
-	const el = document.createElement("div");
-	document.body.append(el);
+// shadowDialog: mount in a dialog inside a shadow root, as in Flow's island
+function mount(t, component, props, { can = () => true, boot = {}, shadowDialog = false } = {}) {
+	const host = document.createElement("div");
+	document.body.append(host);
+	let el = host;
+	if (shadowDialog) {
+		el = host.attachShadow({ mode: "open" }).appendChild(document.createElement("div"));
+		el.setAttribute("role", "dialog");
+	}
 	const app = createApp(component, props);
 	app.provide("flowPage", {
 		can,
 		changed: (doctype) => changes.push(doctype),
 		renamed: (...args) => renames.push(args),
 		takeNewRecord: (key) => newRecords.delete(key),
-		state: { boot: {} },
+		state: { boot },
 	});
 	app.mount(el);
 	t.after(() => {
 		app.unmount();
-		el.remove();
+		host.remove();
 	});
 	return el;
 }
@@ -100,15 +108,45 @@ test("settings load and search beyond the first 200 records, keeping the rows sh
 	assert.equal(el.querySelector("[data-stub=DocForm]").getAttribute("name"), "tool-400");
 });
 
+test("while server scripts are off, a tool that can't run says so in the list, and an agent names the ones it has", async (t) => {
+	const boot = { unavailable_tools: ["frappe/execute", "weather"] };
+	assert.match(getSpecs().tools.notice({ name: "weather" }, boot), /can't run/);
+	assert.equal(getSpecs().tools.notice({ name: "frappe/create" }, boot), "");
+	assert.equal(getSpecs().tools.notice({ name: "weather" }, {}), "");
+	const tools = getSpecs().agents.fields.find((field) => field.name === "tools");
+	const agent = { tools: ["frappe/create", "frappe/execute", "weather"] };
+	assert.match(tools.note(agent, boot), /can't run: execute, weather\.$/);
+	assert.equal(tools.note({ tools: ["frappe/create"] }, boot), "");
+
+	transport.answers["frappe.client.get_list"] = () => [
+		{ name: "frappe/create", title: "Create", type: "Imported", enabled: 1 },
+		{ name: "frappe/execute", title: "Execute", type: "Imported", enabled: 1 },
+	];
+	const el = mount(t, DocPanel, { spec: getSpecs().tools }, { boot });
+	await until(() => el.querySelectorAll("li").length === 2);
+	assert.deepEqual(
+		[...el.querySelectorAll("li")].map(
+			(row) => row.querySelector("[data-stub=Badge]")?.getAttribute("label") ?? ""
+		),
+		["", "Unavailable"]
+	);
+});
+
 test("an older settings search cannot overwrite a newer result", async (t) => {
 	let finishOld;
+	// 10 rows, so the list offers a search
+	const tools = Array.from({ length: 10 }, (_, i) => ({ name: `tool-${i}`, title: `T ${i}` }));
 	transport.answers["frappe.client.get_list"] = ({ or_filters }) => {
-		if (or_filters.length) return [{ name: "new", title: "Matching" }];
-		return new Promise((resolve) => (finishOld = resolve));
+		if (!or_filters.length) return tools;
+		if (or_filters[0][2] === "%Stale%") return new Promise((resolve) => (finishOld = resolve));
+		return [{ name: "new", title: "Matching" }];
 	};
 	const el = mount(t, DocPanel, { spec });
+	await until(() => el.querySelectorAll("li").length === 10);
+	type(el, "Stale");
+	await until(() => finishOld);
 	type(el, "Matching");
-	await until(() => el.querySelector("li"));
+	await until(() => el.querySelectorAll("li").length === 1);
 	finishOld([{ name: "old", title: "Stale" }]);
 	await new Promise((resolve) => setImmediate(resolve));
 	assert.equal(el.querySelectorAll("li").length, 1);
@@ -122,7 +160,7 @@ test("saving keeps the form open; deleting goes back to the list, without the re
 	];
 	const el = mount(t, DocPanel, { spec });
 	await until(() => el.querySelectorAll("li").length === 2);
-	[...el.querySelectorAll("button")].find((b) => b.textContent === "New tool").click();
+	[...el.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "New tool").click();
 	await nextTick();
 	// the form is a stub here, so emit its events for it
 	const form = () => el.querySelector("[data-stub=DocForm]");
@@ -144,6 +182,17 @@ test("saving keeps the form open; deleting goes back to the list, without the re
 	assert.equal(asked.querySelector("[data-stub=DocForm]").getAttribute("title"), "New tool");
 	const again = mount(t, DocPanel, { spec: { ...spec, key: "tools" } });
 	assert.equal(again.querySelector("[data-stub=DocForm]"), null);
+});
+
+test("a record that comes with an app has no Delete; one made on the site has", async (t) => {
+	const menu = async (record) => {
+		transport.answers["frappe.client.get"] = () => ({ name: "source-1", title: "ToDo", ...record });
+		const el = mount(t, DocForm, { spec: sourceSpec, name: "source-1" });
+		await until(() => el.querySelector("input"));
+		return el.querySelector("[aria-label='More actions']");
+	};
+	assert.equal(await menu({ is_system_generated: 1 }), null);
+	assert.ok(await menu({ is_system_generated: 0 }));
 });
 
 test("link and multilink search the server, keeping their options while it loads and the selection always", async (t) => {
@@ -218,7 +267,7 @@ test("a read-only multilink still opens, showing only its picks and nothing to c
 });
 
 test("a provider is picked from the list, and a saved one outside it still shows", (t) => {
-	const field = SPECS.providers.fields.find((f) => f.name === "provider");
+	const field = getSpecs().providers.fields.find((f) => f.name === "provider");
 	const labels = (el) => [...el.querySelectorAll("button")].map((b) => b.textContent);
 	const doc = { doctype: "Flow Provider", provider: "" };
 	const el = mount(t, FieldControl, { field, doc });
@@ -234,7 +283,7 @@ test("a provider is picked from the list, and a saved one outside it still shows
 });
 
 test("a provider's models show without its prefix, a late answer for another is dropped, and a typed id stays when none come", async (t) => {
-	const field = SPECS.models.fields.find((f) => f.name === "model_id");
+	const field = getSpecs().models.fields.find((f) => f.name === "model_id");
 	const pending = {};
 	transport.answers["frappe.flow.doctype.flow_model.flow_model.get_provider_models"] = ({
 		provider,
@@ -300,6 +349,26 @@ async function saveSource(t, name, answers) {
 	)[1].doc;
 }
 
+test("Cmd+S saves a form in a dialog inside Flow's shadow root, where a window listener sees only the root's host", async (t) => {
+	transport.calls.length = 0;
+	Object.assign(transport.answers, {
+		"frappe.client.insert": ({ doc }) => ({ ...doc, name: "source-2" }),
+	});
+	const el = mount(t, DocForm, { spec: sourceSpec, name: null }, { shadowDialog: true });
+	await until(() => el.querySelector("input"));
+	type(el, "ToDo");
+	await nextTick();
+	el.querySelector("input").dispatchEvent(
+		new dom.window.KeyboardEvent("keydown", {
+			key: "s",
+			metaKey: true,
+			bubbles: true,
+			composed: true,
+		})
+	);
+	await until(() => transport.calls.some(([method]) => method === "frappe.client.insert"));
+});
+
 test("an untouched JSON field is saved as no value and a filled one as written; the toast says Created or Saved", async (t) => {
 	toast.shown.length = 0;
 	const created = await saveSource(t, null, {
@@ -322,8 +391,8 @@ test("an untouched JSON field is saved as no value and a filled one as written; 
 });
 
 test("a new record leaves read-only fields out, so the server fills their defaults", () => {
-	assert.equal("source" in newDoc(SPECS.memories), false);
-	assert.equal("status" in newDoc(SPECS.knowledge_sources), false);
+	assert.equal("source" in newDoc(getSpecs().memories), false);
+	assert.equal("status" in newDoc(getSpecs().knowledge_sources), false);
 });
 
 const agentSpec = {
@@ -430,20 +499,20 @@ test("a settings list and an opened record show the spinner until they load", as
 
 	const panel = mount(t, DocPanel, { spec });
 	await until(() => list);
-	assert.ok(panel.querySelector("[data-stub=Spinner]"));
+	assert.ok(panel.querySelector("[data-stub=LoadingText]"));
 	list([]);
-	await until(() => !panel.querySelector("[data-stub=Spinner]"));
+	await until(() => !panel.querySelector("[data-stub=LoadingText]"));
 
 	const form = mount(t, DocForm, { spec: sourceSpec, name: "source-1" });
 	await until(() => record);
-	assert.ok(form.querySelector("[data-stub=Spinner]"));
+	assert.ok(form.querySelector("[data-stub=LoadingText]"));
 	record({ name: "source-1", title: "Old" });
 	await until(() => form.querySelector("input"));
-	assert.equal(form.querySelector("[data-stub=Spinner]"), null);
+	assert.equal(form.querySelector("[data-stub=LoadingText]"), null);
 });
 
 test("the Models tab lists each provider's models, switches one on without asking it, adds one more from the provider's list once it answers, and turns a provider off", async (t) => {
-	const ModelsPanel = await loadComponent("settings/ModelsPanel.vue");
+	const ModelsPanel = await loadComponent("@framework/ui/components/FlowSettings/ModelsPanel.vue");
 	const saved = { ...transport.answers };
 	t.after(() => Object.assign(transport.answers, saved));
 	const sonnet = { name: "Claude Sonnet 5.5", title: "Claude Sonnet 5.5", model_id: "anthropic/claude-sonnet-5-5", enabled: 1 };
@@ -535,13 +604,16 @@ test("the Models tab lists each provider's models, switches one on without askin
 	el.querySelector("[aria-label='Anthropic settings']").click();
 	await nextTick();
 	[...el.querySelectorAll("[role=menuitem]")].find((b) => b.textContent === "Turn off").click();
+	await until(() => dialog.asked.at(-1)?.confirmLabel === "Turn off");
+	assert.equal(turnedOff, null, "nothing saves before the confirm");
+	dialog.asked.at(-1).onConfirm({ close() {} });
 	await until(() => turnedOff);
 	assert.deepEqual(turnedOff, { doctype: "Flow Provider", name: "anthropic", fieldname: "enabled", value: 0 });
 	await until(() => !button("Add model"));
 });
 
-test("a server of one's own is deleted from its menu with its models; a listed provider can't be", async (t) => {
-	const ModelsPanel = await loadComponent("settings/ModelsPanel.vue");
+test("a provider is deleted from its menu with its models", async (t) => {
+	const ModelsPanel = await loadComponent("@framework/ui/components/FlowSettings/ModelsPanel.vue");
 	const saved = { ...transport.answers };
 	t.after(() => Object.assign(transport.answers, saved));
 	let gone = false;
@@ -563,8 +635,8 @@ test("a server of one's own is deleted from its menu with its models; a listed p
 		await nextTick();
 		return [...el.querySelectorAll("[role=menuitem]")];
 	};
-	assert.ok(!(await items("Anthropic")).some((b) => b.textContent === "Delete"));
-	(await items("gateway.example.com")).find((b) => b.textContent === "Delete").click();
+	assert.ok((await items("Anthropic")).some((b) => b.textContent === "Delete"));
+	(await items("gateway.example.com")).findLast((b) => b.textContent === "Delete").click();
 	const asked = dialog.asked.at(-1);
 	assert.equal(asked.message, "“gateway.example.com” and its 1 model will be permanently removed.");
 	gone = true;
@@ -574,7 +646,7 @@ test("a server of one's own is deleted from its menu with its models; a listed p
 });
 
 test("a key names its provider only by a prefix no other provider's keys share", async () => {
-	const { detectService } = await import("../src/chat/setup/services.js");
+	const { detectService } = await loadModule("@framework/ui/components/FlowSettings/services.ts");
 	assert.equal(detectService("sk-ant-api03-abc")?.id, "anthropic");
 	assert.equal(detectService("sk-proj-abc")?.id, "openai");
 	assert.equal(detectService(" AIzaSyabc")?.id, "gemini");

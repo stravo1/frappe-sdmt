@@ -54,7 +54,7 @@ class ConnectedApp(Document):
 	in a Token Cache.
 	"""
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["GET", "POST"])
 	def get_openid_configuration(self):
 		self.check_permission("write")
 		if not self.openid_configuration:
@@ -67,6 +67,12 @@ class ConnectedApp(Document):
 			"/api/method/frappe.integrations.doctype.connected_app.connected_app.callback/" + self.name
 		)
 		self.redirect_uri = urljoin(base_url, callback_path)
+
+		if not self.is_new() and not self.client_id:
+			frappe.throw(
+				_("{0} is required").format(frappe.bold(_(self.meta.get_label("client_id")))),
+				frappe.MandatoryError,
+			)
 
 	def get_oauth2_session(self, user=None, init=False):
 		"""Return an auto-refreshing OAuth2 session which is an extension of a requests.Session()"""
@@ -94,7 +100,7 @@ class ConnectedApp(Document):
 			scope=self.get_scopes(),
 		)
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def initiate_web_application_flow(self, user: str | None = None, success_uri: str | None = None):
 		"""Return an authorization URL for the user. Save state in Token Cache."""
 		user = user or frappe.session.user
@@ -213,7 +219,7 @@ class ConnectedApp(Document):
 
 # OAuth providers must be able to return here before authentication; guests are redirected
 # to login below, and authenticated callbacks must match the stored OAuth state.
-@frappe.whitelist(methods=["GET"], allow_guest=True)  # nosemgrep: guest-whitelisted-method
+@frappe.whitelist(methods=["GET"], allow_guest=True, rate_limit=None)  # nosemgrep: guest-whitelisted-method
 def callback(code: str | None = None, state: str | None = None):
 	"""Handle client's code.
 
@@ -263,7 +269,7 @@ def delete_token_cache(name: str, modified: datetime) -> None:
 		frappe.delete_doc("Token Cache", name, ignore_permissions=True)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def has_token(connected_app: str, connected_user: str | None = None):
 	connected_user = connected_user or frappe.session.user
 	if connected_user != frappe.session.user and not frappe.get_list(

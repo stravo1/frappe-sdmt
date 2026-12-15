@@ -47,9 +47,11 @@ class TestSyncBuiltinAssistant(IntegrationTestCase):
 		self.assertTrue(doc.enabled)
 		expected = sorted(builtin_name(t.name) for t in BUILTIN_TOOLS)
 		self.assertEqual(sorted(row.tool for row in doc.tools), expected)
-		self.assertIn(
-			f"You are helping Administrator (Administrator). Session started on {get_weekday()}, {today()}.",
-			doc.render_instructions(),
+		# last, so the shared text before it stays cacheable across users
+		self.assertTrue(
+			doc.render_instructions().endswith(
+				f"\n\nYou are helping Administrator (Administrator). Session started on {get_weekday()}, {today()}."
+			)
 		)
 		with self.assertRaisesRegex(frappe.ValidationError, "system-generated"):
 			frappe.delete_doc("Flow Agent", ASSISTANT_AGENT_NAME, ignore_permissions=True)
@@ -100,10 +102,12 @@ class TestSyncBuiltinAssistant(IntegrationTestCase):
 		)
 		doc.set("tools", [{"tool": builtin_name(BUILTIN_TOOLS[0].name)}])
 		doc.save(ignore_permissions=True)
+		frappe.db.set_value("Flow Agent", ASSISTANT_AGENT_NAME, "app", None)
 
 		sync_builtin_assistant(model=self.model.name)
 
 		doc.reload()
+		self.assertEqual(doc.app, "frappe")
 		self.assertEqual(doc.instructions, ASSISTANT_INSTRUCTIONS)
 		self.assertEqual(doc.max_iterations, ASSISTANT_MAX_ITERATIONS)
 		self.assertEqual([row.tool for row in doc.tools], [builtin_name(tool.name) for tool in BUILTIN_TOOLS])

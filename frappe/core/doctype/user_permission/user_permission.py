@@ -34,6 +34,7 @@ class UserPermission(Document):
 	# end: auto-generated types
 
 	def validate(self):
+		self.apply_to_all_doctypes = 0 if self.applicable_for else 1
 		self.validate_user_permission()
 		self.validate_default_permission()
 
@@ -88,7 +89,7 @@ def send_user_permissions(bootinfo):
 	bootinfo.user["user_permissions"] = get_user_permissions()
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_current_user_permissions():
 	"""Return the permissions of the logged in user."""
 	return get_user_permissions(frappe.session.user)
@@ -184,7 +185,7 @@ def user_permission_exists(user, allow, for_value, applicable_for=None):
 	)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 @frappe.validate_and_sanitize_search_inputs
 def get_applicable_for_doctype_list(
 	doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict[str, Any]
@@ -219,7 +220,7 @@ def get_permitted_documents(doctype):
 	return [d.get("doc") for d in user_perm_list if d.get("doc")]
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def check_applicable_doc_perm(user: str, doctype: str, docname: str | int):
 	frappe.only_for("System Manager")
 	applicable = []
@@ -251,7 +252,7 @@ def check_applicable_doc_perm(user: str, doctype: str, docname: str | int):
 	return applicable
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def clear_user_permissions(user: str, for_doctype: str):
 	frappe.only_for("System Manager")
 	total = frappe.db.count("User Permission", {"user": user, "allow": for_doctype})
@@ -269,10 +270,10 @@ def clear_user_permissions(user: str, for_doctype: str):
 	return total
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_user_permission_list(allow: str, txt: str | None = None, start: int = 0, page_length: int = 50):
-	"""One page of User Permissions for `allow`, with each user's name and image joined in.
-	`txt` searches the user, their name, the value and the applicable doctype."""
+	"""One page of User Permissions for `allow`, with each user's name, email and image joined in.
+	`txt` searches the user, their email, their name, the value and the applicable doctype."""
 	frappe.only_for("System Manager")
 
 	up = frappe.qb.DocType("User Permission")
@@ -288,6 +289,7 @@ def get_user_permission_list(allow: str, txt: str | None = None, start: int = 0,
 			up.applicable_for,
 			up.apply_to_all_doctypes,
 			user.full_name,
+			user.email,
 			user.user_image,
 		)
 		.where(up.allow == allow)
@@ -300,6 +302,7 @@ def get_user_permission_list(allow: str, txt: str | None = None, start: int = 0,
 		like = f"%{txt}%"
 		query = query.where(
 			up.user.like(like)
+			| user.email.like(like)
 			| user.full_name.like(like)
 			| up.for_value.like(like)
 			| up.applicable_for.like(like)
@@ -307,7 +310,7 @@ def get_user_permission_list(allow: str, txt: str | None = None, start: int = 0,
 	return query.run(as_dict=True)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def add_user_permissions(data: str | dict[str, Any]):
 	"""Add and update the user permissions"""
 	frappe.only_for("System Manager")

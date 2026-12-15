@@ -4,6 +4,7 @@
 frappe.ui.form.on("Print Format", "onload", function (frm) {
 	frm.add_fetch("doc_type", "module", "module");
 	frm.add_fetch("report", "module", "module");
+	frm.set_query("doc_type", () => ({ filters: { istable: 0 } }));
 
 	if (frm.is_new() && !frm.doc.custom_format) {
 		frm.set_value("print_format_builder_beta", 1);
@@ -11,6 +12,12 @@ frappe.ui.form.on("Print Format", "onload", function (frm) {
 });
 
 frappe.ui.form.on("Print Format", {
+	after_delete: function (frm) {
+		const [page, name] = frappe.get_prev_route();
+		if (page && (page !== "print-format-builder" || name !== frm.docname)) return;
+		frappe.route_flags.replace_route = true;
+		frappe.set_route("List", "Print Format");
+	},
 	before_save: function (frm) {
 		frm._created_this_save = frm.is_new();
 	},
@@ -37,7 +44,7 @@ frappe.ui.form.on("Print Format", {
 		if (frm.doc.standard === "Yes" && frappe.session.user !== "Administrator") {
 			frm.set_intro(__("Please duplicate this to make changes"));
 		}
-		frm.trigger("render_buttons");
+		frm.trigger("render_buttons").then(() => frm.trigger("render_convert_button"));
 		frm.toggle_display("standard", frappe.boot.developer_mode);
 		frm.trigger("hide_absolute_value_field");
 	},
@@ -73,7 +80,46 @@ frappe.ui.form.on("Print Format", {
 					});
 				});
 			}
+		} else if (
+			!frm.is_new() &&
+			frm.doc.print_format_for === "Report" &&
+			frm.doc.report &&
+			!frm.doc.disabled &&
+			frappe.model.can_write("Report")
+		) {
+			frappe.db
+				.get_value("Report", frm.doc.report, [
+					"default_print_format",
+					"default_letter_head",
+				])
+				.then(({ message }) => {
+					if (!message || message.default_print_format === frm.doc.name) {
+						return;
+					}
+
+					frm.add_custom_button(__("Set as Default"), () =>
+						frappe
+							.xcall("run_doc_method", {
+								dt: "Report",
+								dn: frm.doc.report,
+								method: "set_print_defaults",
+								args: {
+									print_format: frm.doc.name,
+									letter_head: message.default_letter_head,
+								},
+							})
+							.then(() => frm.refresh())
+					);
+				});
 		}
+	},
+	render_convert_button: function (frm) {
+		if (frm.is_new() || !frm.doc.print_designer || !frappe.user.has_role("System Manager")) {
+			return;
+		}
+		frm.add_custom_button(__("Convert to Editor Format"), () =>
+			frappe.set_route("print-designer-migration", frm.doc.name)
+		);
 	},
 	custom_format: function (frm) {
 		var value = frm.doc.custom_format ? 0 : 1;
@@ -84,7 +130,7 @@ frappe.ui.form.on("Print Format", {
 		if (frm.doc.custom_format) {
 			frm.set_value("print_format_builder_beta", 0);
 		}
-		frm.trigger("render_buttons");
+		frm.trigger("render_buttons").then(() => frm.trigger("render_convert_button"));
 	},
 	doc_type: function (frm) {
 		frm.trigger("hide_absolute_value_field");

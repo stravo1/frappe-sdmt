@@ -4,6 +4,7 @@ import datetime
 import json
 import math
 import threading
+from typing import TYPE_CHECKING
 
 import frappe
 from frappe import _, scrub
@@ -22,8 +23,9 @@ from frappe.model.document import Document
 from frappe.modules import make_boilerplate
 from frappe.modules.export_file import export_to_files
 from frappe.utils import cast, cint, cstr, get_datetime, get_timedelta, now, nowtime, sbool
-from frappe.utils.safe_exec import check_safe_sql_query, safe_exec
-from frappe.utils.xlsxutils import XLSXMetadata
+
+if TYPE_CHECKING:
+	from frappe.utils.xlsxutils import XLSXMetadata
 
 FRAMEWORK_FILTER_KEYS = ("translate_data", "prepared_report_name")
 
@@ -48,6 +50,7 @@ class Report(Document):
 		columns: DF.Table[ReportColumn]
 		default_letter_head: DF.Link | None
 		default_print_format: DF.Link | None
+		description: DF.SmallText | None
 		disable_prepared_report_automation: DF.Check
 		disabled: DF.Check
 		doctype_to_sync: DF.Table[DoctypeToSync]
@@ -66,6 +69,7 @@ class Report(Document):
 		report_script: DF.Code | None
 		report_type: DF.Literal["Report Builder", "Query Report", "Script Report", "Custom Report"]
 		roles: DF.Table[HasRole]
+		site_print_defaults: DF.Check
 		snapshot_report: DF.Check
 		timeout: DF.Int
 		validate_filters: DF.Check
@@ -101,7 +105,7 @@ class Report(Document):
 		if self.default_print_format and self.has_value_changed("default_print_format"):
 			self.validate_default_print_format()
 
-		if self.default_letter_head and self.has_value_changed("letter_head"):
+		if self.default_letter_head and self.has_value_changed("default_letter_head"):
 			self.validate_default_letter_head()
 
 		if self.validate_filters:
@@ -144,6 +148,7 @@ class Report(Document):
 
 	def before_export(self, doc):
 		doc.prepared_report = 0
+		doc.site_print_defaults = 0
 
 	def on_trash(self):
 		if self.is_standard == "Yes":
@@ -181,7 +186,7 @@ class Report(Document):
 	def get_columns(self):
 		return [d.as_dict(no_default_fields=True, no_child_table_fields=True) for d in self.columns]
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def set_doctype_roles(self):
 		if not self.get("roles") and self.is_standard == "No":
 			meta = frappe.get_meta(self.ref_doctype)
@@ -227,6 +232,8 @@ class Report(Document):
 	def execute_query_report(self, filters):
 		if not self.query:
 			frappe.throw(_("Must specify a Query to run"), title=_("Report Document Error"))
+
+		from frappe.utils.safe_exec import check_safe_sql_query
 
 		check_safe_sql_query(self.query)
 
@@ -287,6 +294,8 @@ class Report(Document):
 		return self.get_module_method("execute")(frappe._dict(filters))
 
 	def execute_script(self, filters):
+		from frappe.utils.safe_exec import safe_exec
+
 		# server script
 		loc = {"filters": frappe._dict(filters), "data": None, "result": None}
 		safe_exec(self.report_script, None, loc, script_filename=f"Report {self.name}")
@@ -508,6 +517,9 @@ class Report(Document):
 			frappe.throw(_("Standard reports can only be created in developer mode."))
 
 	def validate_default_print_format(self):
+		if not self.default_print_format:
+			return
+
 		pf = frappe.db.get_value(
 			"Print Format",
 			self.default_print_format,
@@ -518,7 +530,7 @@ class Report(Document):
 		if not pf or pf.report != self.name or pf.print_format_for != "Report" or pf.disabled:
 			frappe.throw(_("Selected Print Format is invalid for this Report."))
 
-	def validate_default_letter_head(self):
+	def validate_default_letter_head(self, standard_only: bool = True) -> None:
 		if not self.default_letter_head:
 			return
 
@@ -532,7 +544,7 @@ class Report(Document):
 		if (
 			not letter_head
 			or letter_head.letter_head_for != "Report"
-			or (self.is_standard == "Yes" and letter_head.standard != "Yes")
+			or (standard_only and self.is_standard == "Yes" and letter_head.standard != "Yes")
 			or letter_head.disabled
 		):
 			frappe.throw(
@@ -541,9 +553,27 @@ class Report(Document):
 				)
 			)
 
-	@frappe.whitelist()
-	def toggle_disable(self, disable: bool):
+	@frappe.whitelist(methods=["POST"])
+	def set_print_defaults(self, print_format: str | None = None, letter_head: str | None = None) -> None:
 		if not self.has_permission("write"):
+			frappe.throw(_("You are not allowed to edit the report."))
+
+		self.default_print_format = print_format
+		self.default_letter_head = letter_head
+		self.validate_default_print_format()
+		self.validate_default_letter_head(standard_only=False)
+		self.db_set(
+			{
+				"default_print_format": print_format,
+				"default_letter_head": letter_head,
+				"site_print_defaults": 1,
+			},
+			update_modified=False,
+		)
+
+	@frappe.whitelist(methods=["POST"])
+	def toggle_disable(self, disable: bool):
+		if not frappe.has_permission(self.doctype, "write", doc=self):
 			frappe.throw(_("You are not allowed to edit the report."))
 
 		self.db_set("disabled", cint(disable))
@@ -611,14 +641,19 @@ class Report(Document):
 def get_filter_default(row, user):
 	if row.default == "__user":
 		default = user
+	elif row.default == "user_fullname":
+		default = frappe.get_cached_value("User", user, "full_name")
 	elif not row.default and row.fieldtype == "Link" and row.options != "User":
 		default = get_link_user_default(row, user)
 	elif row.fieldtype == "Datetime" and cstr(row.default).lower() == "now":
 		default = now()
 	elif row.fieldtype == "Time" and cstr(row.default).lower() == "now":
 		default = nowtime()
-	else:
+	elif row.default:
 		default = get_static_default_value(row, [], [])
+	else:
+		# A Select without a default stays empty: its first option is not a default.
+		default = None
 
 	if default and row.fieldtype == "MultiSelectList":
 		return [default]

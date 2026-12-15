@@ -135,7 +135,7 @@ def get_messages_for_boot():
 	return get_all_translations(frappe.local.lang)
 
 
-@frappe.whitelist(allow_guest=True, methods=["GET"])
+@frappe.whitelist(allow_guest=True, methods=["GET"], rate_limit=None)  # nosemgrep: guest-whitelisted-method
 @http_cache(max_age=31536000)
 def get_boot_translations(lang: str | None = None) -> dict[str, str]:
 	"""Return all translations for the current user's language."""
@@ -150,7 +150,8 @@ def get_all_translations(lang: str) -> dict[str, str]:
 
 	:param lang: Language Code, e.g. `hi` or `es-CO`
 	"""
-	if not lang:
+	loading = getattr(frappe.local, "_loading_translations", None)
+	if not lang or (loading and lang in loading):
 		return {}
 
 	def _merge_translations():
@@ -173,6 +174,10 @@ def get_all_translations(lang: str) -> dict[str, str]:
 
 		return all_translations
 
+	if loading is None:
+		loading = set()
+		frappe.local._loading_translations = loading
+	loading.add(lang)
 	try:
 		return frappe.cache.hget(MERGED_TRANSLATION_KEY, lang, generator=_merge_translations)
 	except Exception:
@@ -180,6 +185,8 @@ def get_all_translations(lang: str) -> dict[str, str]:
 		# where locals are not initialized, translations don't make much sense there
 		frappe.logger().error("Unable to load translations", exc_info=True)
 		return {}
+	finally:
+		loading.discard(lang)
 
 
 def get_translations_from_apps(lang, apps=None):
@@ -587,7 +594,7 @@ def get_all_messages_from_js_files(app_name=None):
 	for app in [app_name] if app_name else frappe.get_installed_apps(_ensure_on_bench=True):
 		if os.path.exists(frappe.get_app_path(app, "public")):
 			for basepath, folders, files in os.walk(frappe.get_app_path(app, "public")):  # noqa: B007
-				if "frappe/public/js/lib" in basepath:
+				if "frappe/public/js/lib" in basepath or "public/dist" in basepath:
 					continue
 
 				for fname in files:
@@ -914,7 +921,7 @@ def deduplicate_messages(messages):
 	return [next(g) for k, g in itertools.groupby(messages, op)]
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_translations_for_source(source: str | None = None, translation_dict: str | dict | None = None):
 	if not (source and translation_dict):
 		return
@@ -949,7 +956,7 @@ def update_translations_for_source(source: str | None = None, translation_dict: 
 	return translation_records
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"], rate_limit=None)  # nosemgrep: guest-whitelisted-method  # fmt: skip
 def get_all_languages(with_language_name: bool = False) -> list:
 	"""Return all enabled language codes ar, ch etc."""
 

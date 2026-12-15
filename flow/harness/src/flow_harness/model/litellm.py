@@ -14,6 +14,8 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+import httpx
+
 from flow_harness.events import (
 	AnyEvent,
 	AssistantMessage,
@@ -31,11 +33,18 @@ from flow_harness.events import (
 )
 from flow_harness.model.base import Model, ModelRequest
 from flow_harness.model.cancellation import ModelCancelled, await_with_cancellation, iterate_with_cancellation
-from flow_harness.model.catalog import model_supports_images
-from flow_harness.model.content import ResolvedImage, resolve_tool_images, resolve_user_content
+from flow_harness.model.catalog import model_limits, model_supports_images
+from flow_harness.model.content import (
+	ResolvedImage,
+	resolve_tool_images,
+	resolve_user_content,
+	tool_result_text,
+)
 from flow_harness.model.errors import normalize_litellm_error
 from flow_harness.model.retry import run_with_retries
 from flow_harness.model.tool_display import tool_call_display_ready_event, with_tool_call_displays
+
+STREAM_IDLE_TIMEOUT_SECONDS = 120.0
 
 
 class LiteLLMModel(Model):
@@ -79,7 +88,7 @@ class LiteLLMModel(Model):
 
 	def _model_limits(self) -> tuple[int | None, int | None]:
 		if self._limits is None:
-			self._limits = litellm_limits(self.name)
+			self._limits = model_limits(self.name)
 		return self._limits
 
 	async def run(self, request: ModelRequest) -> AsyncIterator[AnyEvent]:
@@ -140,10 +149,12 @@ class LiteLLMModel(Model):
 		cancellation: asyncio.Event | None,
 		tool_display_templates: Mapping[str, str],
 	) -> AsyncIterator[AnyEvent]:
-		import litellm
+		litellm = load_litellm()
 
 		try:
-			response = await await_with_cancellation(litellm.acompletion(**kwargs), cancellation)
+			response = await await_with_cancellation(
+				asyncio.wait_for(litellm.acompletion(**kwargs), _completion_timeout(kwargs)), cancellation
+			)
 		except ModelCancelled:
 			raise
 		except Exception as exc:
@@ -172,11 +183,13 @@ class LiteLLMModel(Model):
 		cancellation: asyncio.Event | None,
 		tool_display_templates: Mapping[str, str],
 	) -> AsyncIterator[AnyEvent]:
-		import litellm
+		litellm = load_litellm()
 
 		kwargs["stream"] = True
 		kwargs["stream_options"] = {"include_usage": True}
 		assembler = _ResponseAssembler(tool_display_templates=tool_display_templates)
+		timeout = _completion_timeout(kwargs)
+		stream: AsyncIterator[Any] | None = None
 		try:
 			# acompletion returns `ModelResponse | CustomStreamWrapper` and picks at
 			# runtime from the `stream` value, which is inside our kwargs dict — so the
@@ -184,35 +197,59 @@ class LiteLLMModel(Model):
 			# only opens the response; chunks come from iterating it.
 			stream = cast(
 				AsyncIterator[Any],
-				await await_with_cancellation(litellm.acompletion(**kwargs), cancellation),
+				await await_with_cancellation(
+					asyncio.wait_for(litellm.acompletion(**kwargs), timeout),
+					cancellation,
+				),
 			)
-			async for chunk in iterate_with_cancellation(stream, cancellation):
+			async for chunk in iterate_with_cancellation(stream, cancellation, idle_timeout=timeout):
 				for event in assembler.add_chunk(chunk):
 					yield event
 		except ModelCancelled:
 			assembler.finish_reason = "aborted"  # keep any partial content in the terminal
 		except Exception as exc:
-			raise normalize_litellm_error(exc, provider=self.provider) from exc
+			error = normalize_litellm_error(exc, provider=self.provider)
+			# LiteLLM withholds the finish reason until its trailing usage chunk.
+			finish_reason = assembler.finish_reason or _attr(stream, "received_finish_reason")
+			if error.kind not in {"timeout", "transport"} or finish_reason is None:
+				raise error from exc
+			assembler.finish_reason = finish_reason
+			chunks = _attr(stream, "chunks")
+			if chunks:
+				response = litellm.stream_chunk_builder(
+					chunks=chunks, messages=kwargs["messages"], logging_obj=_attr(stream, "logging_obj")
+				)
+				assembler.raw_usage = _attr(response, "usage")
 
 		yield assembler.assistant_message(self)
 		yield assembler.usage()
 
 
-def litellm_limits(name: str) -> tuple[int | None, int | None]:
-	"""(context window, max output) from LiteLLM's catalog, else from the id behind the
-	prefix when the full name has no window (a gateway's custom_openai/openai/gpt-x)."""
+def _completion_timeout(kwargs: Mapping[str, Any]) -> float | None:
+	"""Use HTTPX's read limit for response silence, including explicitly disabled limits."""
+	from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
+
+	timeout = kwargs.get("timeout")
+	if timeout is None:
+		timeout = kwargs.get("request_timeout")
+	if timeout is None:
+		timeout = get_configured_request_timeout()
+	if timeout is None:
+		timeout = STREAM_IDLE_TIMEOUT_SECONDS
+	if isinstance(timeout, httpx.Timeout):
+		return timeout.read
+	return float(timeout)
+
+
+def load_litellm():
+	"""litellm, imported on first use: it is most of the server's memory, and a bench
+	that never runs a model never pays for it."""
+	# this can run in a worker thread: litellm 1.104+ breaks when another thread logs during its import
 	import litellm
 
-	for candidate in filter(None, (name, name.partition("/")[2])):
-		try:
-			info = litellm.get_model_info(candidate)
-		except Exception:
-			continue
-		context = info.get("max_input_tokens") or info.get("max_tokens")
-		if context:
-			output = info.get("max_output_tokens")
-			return int(context), int(output) if output else None
-	return None, None
+	# silence the "Provider List / Give Feedback" lines litellm prints on errors
+	litellm.suppress_debug_info = True
+	return litellm
 
 
 @dataclass(slots=True)
@@ -483,7 +520,7 @@ def _openai_messages(
 				{
 					"role": "tool",
 					"tool_call_id": message.tool_call_id,
-					"content": message.content,
+					"content": tool_result_text(message, supports_images=supports_images),
 				}
 			)
 			pending_images.extend(
@@ -525,7 +562,7 @@ def _uses_explicit_prompt_caching(model: str) -> bool:
 	if prefix == "anthropic":
 		return True
 	try:
-		import litellm
+		litellm = load_litellm()
 
 		resolved_model, provider, _, _ = litellm.get_llm_provider(model=model)
 	except Exception:

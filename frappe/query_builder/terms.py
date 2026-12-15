@@ -14,23 +14,33 @@ from frappe.utils.data import format_time, format_timedelta
 class NamedParameterWrapper:
 	"""Utility class to hold parameter values and keys"""
 
-	__slots__ = ("parameters",)
+	__slots__ = ("_term_keys", "parameters")
 
 	def __init__(self) -> None:
 		self.parameters = {}
+		self._term_keys = {}
 
-	def get_sql(self, param_value: Any, **kwargs) -> str:
+	def get_sql(self, param_value: Any, term: Term | None = None, **kwargs) -> str:
 		"""Return SQL for a parameter, while adding the real value in a dict.
+
+		A term rendered twice, like `COALESCE(x, '')` in both SELECT and GROUP BY, keeps
+		one parameter: Postgres binds each separately and would not match the two.
 
 		Args:
 		        param_value (Any): Value of the parameter
+		        term (Term): The term the value belongs to
 
 		Return:
 		        str: parameter used in the SQL query
 		"""
+		if term is not None and id(term) in self._term_keys:
+			return self._term_keys[id(term)][1]
 		param_key = f"%(param{len(self.parameters) + 1})s"
 		assert param_key[2:-2] not in self.parameters, "generated parameter keys must be unique"
 		self.parameters[param_key[2:-2]] = param_value
+		if term is not None:
+			# hold the term, so a term freed mid-render can't pass its id to another
+			self._term_keys[id(term)] = (term, param_key)
 		return param_key
 
 	def get_parameters(self) -> dict[str, Any]:
@@ -62,7 +72,7 @@ class ParameterizedValueWrapper(ValueWrapper):
 		if param_wrapper and isinstance(self.value, str):
 			# add quotes if it's a string value
 			value_sql = self.get_value_sql(quote_char=quote_char, **kwargs)
-			sql = param_wrapper.get_sql(param_value=value_sql, **kwargs)
+			sql = param_wrapper.get_sql(param_value=value_sql, term=self, **kwargs)
 		else:
 			# * BUG: pypika doesen't parse timedeltas and datetime.time
 			if isinstance(self.value, timedelta):
@@ -169,6 +179,29 @@ class PostgresAwareCriterion(BasicCriterion):
 			else self.default_comparator
 		)
 		return super().get_sql(**kwargs)
+
+
+class LikeCriterion(PostgresAwareCriterion):
+	"""LIKE / NOT LIKE with a backslash escaping `%` and `_` on every database."""
+
+	has_escape_clause = False
+
+	def get_sql(self, **kwargs: Any) -> str:
+		sql = super().get_sql(**kwargs)
+		if self.has_escape_clause or not renders_for_sqlite(kwargs.get("dialect")):
+			return sql
+		pattern = self.right.value if isinstance(self.right, ValueWrapper) else None
+		if isinstance(pattern, str) and "\\" not in pattern:
+			return sql
+		# MariaDB and Postgres escape with a backslash by default; SQLite has no default.
+		# CHAR(92) is a backslash: a quoted one would read as an escaped quote to the placeholder parser.
+		return f"{sql} ESCAPE CHAR(92)"
+
+
+def renders_for_sqlite(dialect: Dialects | None) -> bool:
+	if dialect:
+		return dialect == Dialects.SQLLITE
+	return bool(frappe.db and frappe.db.db_type == "sqlite")
 
 
 def renders_for_postgres(dialect: Dialects | None) -> bool:

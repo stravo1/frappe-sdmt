@@ -192,7 +192,8 @@ def serialize_job(job: Job) -> frappe._dict:
 		job_id=job.id,
 		queue=job.origin.rsplit(":", 1)[1],
 		job_name=job_name,
-		status=job.get_status(),
+		# Use the fetched status: a re-read raises if the job expired after the fetch.
+		status=job.get_status(refresh=False),
 		started_at=convert_utc_to_system_timezone(job.started_at) if job.started_at else "",
 		ended_at=convert_utc_to_system_timezone(job.ended_at) if job.ended_at else "",
 		time_taken=(job.ended_at - job.started_at).total_seconds() if job.ended_at else "",
@@ -214,7 +215,7 @@ def for_current_site(job: Job) -> bool:
 def filter_current_site_jobs(job_ids: list[str]) -> list[str]:
 	site = frappe.local.site
 
-	return [j for j in job_ids if j.startswith(site)]
+	return [j for j in job_ids if j.startswith(f"{site}||")]
 
 
 def _eval_filters(filter, values: list[str]) -> list[str]:
@@ -278,7 +279,7 @@ def fetch_job_ids(queue: Queue, status: str) -> list[str]:
 	return []
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def remove_failed_jobs():
 	frappe.only_for("System Manager")
 	for queue in get_queues():
@@ -300,12 +301,12 @@ def get_all_queued_jobs():
 	return [job for job in jobs if for_current_site(job)]
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def stop_job(job_id: str):
 	frappe.get_doc("RQ Job", job_id).stop_job()
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_custom_queues():
 	frappe.has_permission("RQ Job", throw=True)
 	return list((frappe.conf.workers or {}).keys())

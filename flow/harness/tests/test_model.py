@@ -21,6 +21,8 @@ from flow_harness.model import (
 	get_model,
 	register_provider,
 )
+from flow_harness.model.anthropic_messages import AnthropicMessagesModel
+from flow_harness.model.chat_completions import ChatCompletionsModel
 from flow_harness.model.discovery import context_window_for
 from flow_harness.model.litellm import (
 	_build_tool_call,
@@ -171,6 +173,98 @@ async def test_litellm_cancellation_closes_active_stream(monkeypatch):
 	assert events[0].stop_reason == "aborted"
 
 
+async def test_litellm_retries_a_stream_that_goes_silent(monkeypatch):
+	monkeypatch.setattr("flow_harness.model.litellm.STREAM_IDLE_TIMEOUT_SECONDS", 0.05)
+	monkeypatch.setattr("flow_harness.model.retry._retry_delay_seconds", lambda error, retry_index: 0)
+	attempts = 0
+	closed = []
+
+	class SilentStream:
+		def __aiter__(self):
+			return self
+
+		async def __anext__(self):
+			await asyncio.Event().wait()
+
+		async def aclose(self):
+			closed.append(self)
+
+	async def completion(**kwargs):
+		nonlocal attempts
+		attempts += 1
+		if attempts == 1:
+			await asyncio.Event().wait()
+		if attempts == 2:
+			return SilentStream()
+
+		async def iterator():
+			yield _chunk({"content": "back"}, finish_reason="stop")
+
+		return iterator()
+
+	monkeypatch.setattr("litellm.acompletion", completion)
+	model = LiteLLMModel("openai/test")
+	events = await asyncio.wait_for(
+		_collect(model.run(ModelRequest(messages=[UserMessage(content="hi")]))), timeout=2
+	)
+
+	assert attempts == 3
+	assert len(closed) == 1
+	assert [e.kind for e in events if e.type == "retry" and e.status == "scheduled"] == ["timeout"] * 2
+	message = next(e for e in events if e.type == "assistant_message")
+	assert message.text == "back"
+
+
+async def test_litellm_nonstream_timeout_exhausts_retries(monkeypatch):
+	monkeypatch.setattr("flow_harness.model.litellm.STREAM_IDLE_TIMEOUT_SECONDS", 0.02)
+	monkeypatch.setattr("flow_harness.model.retry._retry_delay_seconds", lambda error, retry_index: 0)
+	attempts = 0
+
+	async def completion(**kwargs):
+		nonlocal attempts
+		attempts += 1
+		await asyncio.Event().wait()
+
+	monkeypatch.setattr("litellm.acompletion", completion)
+	request = ModelRequest(messages=[UserMessage(content="hi")], stream=False)
+	model = LiteLLMModel("openai/test")
+	with pytest.raises(ProviderError) as raised:
+		await asyncio.wait_for(_collect(model.run(request)), timeout=1)
+	assert (raised.value.kind, raised.value.retryable, attempts) == ("timeout", True, 3)
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("source", ["params", "sdk"])
+async def test_litellm_honors_longer_timeouts(monkeypatch, stream, source):
+	monkeypatch.setattr("flow_harness.model.litellm.STREAM_IDLE_TIMEOUT_SECONDS", 0.01)
+	monkeypatch.setattr("flow_harness.model.retry._retry_delay_seconds", lambda error, retry_index: 0)
+	attempts = 0
+
+	async def completion(**kwargs):
+		nonlocal attempts
+		attempts += 1
+		await asyncio.sleep(0.03)
+		if not stream:
+			return {"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]}
+
+		async def iterator():
+			await asyncio.sleep(0.03)
+			yield _chunk({"content": "done"}, finish_reason="stop")
+
+		return iterator()
+
+	monkeypatch.setattr("litellm.acompletion", completion)
+	params = {"timeout": 1.0} if source == "params" else None
+	if source == "sdk":
+		monkeypatch.setattr("litellm.request_timeout", 1.0)
+	model = LiteLLMModel("openai/test")
+	request = ModelRequest(messages=[UserMessage(content="hi")], stream=stream, params=params)
+	events = await asyncio.wait_for(_collect(model.run(request)), timeout=1)
+	assert attempts == 1
+	assert next(e for e in events if e.type == "assistant_message").text == "done"
+	assert not any(e.type == "retry" for e in events)
+
+
 async def test_litellm_disables_sdk_retries_and_owns_the_attempts(monkeypatch):
 	"""One acompletion call is one provider attempt; the retry budget lives in Flow."""
 	monkeypatch.setattr("flow_harness.model.retry._retry_delay_seconds", lambda error, retry_index: 0)
@@ -234,17 +328,8 @@ def test_get_model_dispatches_on_the_name_prefix():
 
 
 def test_gateway_model_takes_limits_from_the_id_behind_its_prefix(monkeypatch):
-	catalog = {
-		"custom_openai/openai/gpt-x": {"max_input_tokens": None},  # LiteLLM's stub for a gateway id
-		"openai/gpt-x": {"max_input_tokens": 400_000, "max_output_tokens": 64_000},
-	}
-
-	def get_model_info(name):
-		if name not in catalog:
-			raise Exception("This model isn't mapped yet.")
-		return catalog[name]
-
-	monkeypatch.setattr("litellm.get_model_info", get_model_info)
+	bundled = {"openai": {"gpt-x": {"context": 400_000, "output": 64_000, "images": True, "tools": True}}}
+	monkeypatch.setattr("flow_harness.model.catalog._bundled_models", lambda: bundled)
 
 	gateway = LiteLLMModel("custom_openai/openai/gpt-x")
 	assert (gateway.context_window, gateway.max_output_tokens) == (400_000, 64_000)
@@ -281,6 +366,44 @@ def test_opencode_go_routes_each_family_to_its_wire_protocol():
 
 	with pytest.raises(ValueError, match="opencode-go/<model-id>"):
 		get_model("opencode-go")
+
+
+def test_grove_sends_claude_to_its_anthropic_api_and_the_rest_to_its_openai_api(monkeypatch):
+	bundled = {
+		"anthropic": {"claude-x": {"context": 200_000, "output": 64_000, "images": True, "tools": True}},
+		"openai": {"gpt-x": {"context": 272_000, "output": 128_000, "images": False, "tools": True}},
+	}
+	monkeypatch.setattr("flow_harness.model.catalog._bundled_models", lambda: bundled)
+	gateway = "https://ai.example.com/"
+	access = {"api_key": "grove-key", "api_base": gateway, "headers": {"X-Team": "a"}, "params": {"seed": 1}}
+
+	# each model by the id Grove lists it under, with its vendor's facts
+	messages = (
+		AnthropicMessagesModel,
+		"https://ai.example.com/anthropic/v1/messages",
+		{"anthropic-version": "2023-06-01", "X-Team": "a", "x-api-key": "grove-key"},
+	)
+	chat = (
+		ChatCompletionsModel,
+		"https://ai.example.com/openai/v1/chat/completions",
+		{"X-Team": "a", "Authorization": "Bearer grove-key"},
+	)
+	for name, (kind, url, headers), facts in (
+		("grove/anthropic/claude-x", messages, (200_000, 64_000, True)),
+		("grove/openai/gpt-x", chat, (272_000, 128_000, False)),
+		("grove/baseten/unlisted", chat, (None, None, None)),
+	):
+		model = get_model(name, **access)
+		assert type(model) is kind, name
+		assert model._request_headers() == headers
+		assert model._params == {"seed": 1}
+		assert (model._url, model._model_id) == (url, name.removeprefix("grove/"))
+		assert (model.provider, model.model, model.name) == ("grove", name, name)
+		assert (model.context_window, model.max_output_tokens, model.supports_images) == facts, name
+
+	for name, api_base in (("grove", gateway), ("grove/openai/gpt-6-luna", None)):
+		with pytest.raises(ValueError, match="grove/<model-id>"):
+			get_model(name, api_base=api_base)
 
 
 def test_stop_reason_prefers_the_provider_signal_over_tool_presence():

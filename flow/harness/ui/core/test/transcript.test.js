@@ -10,6 +10,7 @@ import {
 	compactDisplayText,
 	conversationTitle,
 	formatDuration,
+	hasUsage,
 	initialConversation,
 	invokedSkills,
 	modelTitle,
@@ -377,6 +378,9 @@ test("duration formatting matches compact t3code-style buckets", () => {
 	assert.equal(formatDuration(2_440), "2s")
 	assert.equal(formatDuration(21_600), "22s")
 	assert.equal(formatDuration(125_000), "2m 5s")
+	assert.equal(formatDuration(3_600_000), "1h")
+	assert.equal(formatDuration(3_725_000), "1h 2m")
+	assert.equal(formatDuration(392_983_000), "4d 13h")
 })
 
 test("settled turns collapse intermediate work and preserve the final response", () => {
@@ -1149,4 +1153,11 @@ test("a tool's output shaped like a denial is not one", () => {
 	const items = buildItems(conversation)
 	assert.ok(!items.some((item) => item.kind === "notice"))
 	assert.equal(stepDecision(conversation.entries.find((e) => e.type === "tool_result")), null)
+})
+
+test("a chat has usage to show once it holds context or has spent tokens", () => {
+	const conversation = initialConversation()
+	assert.equal(hasUsage(conversation), false)
+	assert.equal(hasUsage({ ...conversation, contextTokens: 1200 }), true)
+	assert.equal(hasUsage({ ...conversation, contextTokens: null, usage: { ...conversation.usage, output: 5 } }), true)
 })

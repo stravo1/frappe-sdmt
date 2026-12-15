@@ -30,7 +30,7 @@ function draw(panel, doctype) {
 	Promise.all([
 		perm_call("get_permissions", { doctype }),
 		// A Custom DocPerm row means this doctype's permissions diverge from standard.
-		frappe.doctype_settings.get_list("Custom DocPerm", {
+		frappe.db.get_list("Custom DocPerm", {
 			filters: { parent: doctype },
 			fields: ["name"],
 			limit: 1,
@@ -211,14 +211,9 @@ function customized_banner(panel, doctype, reload) {
 
 	return frappe.ui
 		.alert({
-			title: __("Permissions for this doctype have been customized."),
+			title: __("Permissions for this document have been customized."),
 			theme: "yellow",
-			footer: frappe.ui.button({
-				label: __("Reset to default"),
-				size: "sm",
-				variant: "outline",
-				onclick: reset,
-			}),
+			primary_action: { label: __("Reset to default"), onclick: reset },
 		})
 		.addClass("dts-perm-banner");
 }

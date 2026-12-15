@@ -2,6 +2,7 @@ import datetime
 import re
 from contextlib import contextmanager
 from decimal import Decimal
+from functools import lru_cache
 from itertools import batched
 
 import psycopg
@@ -140,10 +141,15 @@ SKIP_DATA_TOKEN_REGEX = r"""
 	    | /\*.*?\*/                          # block comment
 	  )
 """
-# an int compared with =, < or >, quoted so postgres casts it to the column's type
-PG_TRANSFORM_PATTERN = re.compile(
-	SKIP_DATA_TOKEN_REGEX + r"| (?P<operator>[=><]+)\s*(?P<number>[+-]?\d+)(\.0)?(?![a-zA-Z\.\d])",
-	flags=re.DOTALL | re.VERBOSE,
+# MySQL's REGEXP / NOT REGEXP -> postgres `~*` / `!~*` (case-insensitive, matching MySQL's default
+# collation), and an int compared with =, < or > is quoted so postgres casts it to the column's type.
+MYSQL_SYNTAX_PATTERN = re.compile(
+	SKIP_DATA_TOKEN_REGEX
+	+ r"""
+	| \s(?P<negated>NOT\s+)?REGEXP\s
+	| (?P<operator>[=><]+)\s*(?P<integer>[+-]?\d+)(?:\.0)?(?![a-zA-Z.\d])
+	""",
+	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
 # tables from framework_postgres.sql, which every site of a cell has from the start
 # columns that a cell adds to tables, which documents and queries never name
@@ -180,12 +186,6 @@ UNIQUE_KEY_PATTERN = re.compile(
 	SKIP_DATA_TOKEN_REGEX
 	+ r"""| (?P<unique>(?:\bCREATE\s+UNIQUE\s+INDEX\b[^(;]*?|\bADD\s+CONSTRAINT\s+(?:"(?:[^"]|"")*"|\S+)\s+UNIQUE\s*)\()
 	(?!\s*"?tenant"?\s*[,)])""",
-	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
-)
-# MySQL's REGEXP / NOT REGEXP -> postgres `~*` / `!~*` (case-insensitive, matching MySQL's default
-# collation).
-REGEXP_PATTERN = re.compile(
-	SKIP_DATA_TOKEN_REGEX + r"| \s(?P<negated>NOT\s+)?REGEXP\s",
 	flags=re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
 # A string continued on a new line keeps its type.
@@ -229,15 +229,11 @@ def _prefix_unique_key(match: re.Match) -> str:
 	return f'{match.group("unique")}"{TENANT_COLUMN}", '
 
 
-def _quote_compared_number(match: re.Match) -> str:
+def _rewrite_mysql_syntax(match: re.Match) -> str:
 	if (skipped := match.group("skip")) is not None:
 		return skipped
-	return f"{match.group('operator')} '{match.group('number')}'"
-
-
-def _replace_regexp_operator(match: re.Match) -> str:
-	if (skipped := match.group("skip")) is not None:
-		return skipped
+	if (operator := match.group("operator")) is not None:
+		return f"{operator} '{match.group('integer')}'"
 	return " !~* " if match.group("negated") else " ~* "
 
 
@@ -263,11 +259,13 @@ class PostgresExceptionUtil:
 		# wait, but postgres aborts the loser with SERIALIZATION_FAILURE ("could not serialize
 		# access due to concurrent update"). Classifying it here routes it through frappe's deadlock
 		# retry instead of surfacing as an unhandled query error.
-		return isinstance(e, errors.DeadlockDetected | errors.SerializationFailure)
+		return isinstance(
+			e, errors.DeadlockDetected | errors.SerializationFailure | frappe.QueryDeadlockError
+		)
 
 	@staticmethod
 	def is_timedout(e):
-		return isinstance(e, errors.QueryCanceled | errors.LockNotAvailable)
+		return isinstance(e, errors.QueryCanceled | errors.LockNotAvailable | frappe.QueryTimeoutError)
 
 	@staticmethod
 	def is_read_only_mode_error(e) -> bool:
@@ -323,7 +321,7 @@ class PostgresExceptionUtil:
 
 	@staticmethod
 	def is_statement_timeout(e):
-		return PostgresDatabase.is_timedout(e) or isinstance(e, frappe.QueryTimeoutError)
+		return PostgresDatabase.is_timedout(e)
 
 	@staticmethod
 	def is_data_too_long(e):
@@ -470,6 +468,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			if self.user == frappe.conf.get("db_user") and is_site_suspended():
 				raise frappe.SiteSuspendedError(f"Site {frappe.local.site} is suspended")
 			raise
+		conn.prepared_max = 500
 		# set after connecting, not as startup options, which PgBouncer rejects or drops
 		conn.execute(
 			sql.SQL(
@@ -671,6 +670,9 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			self._transaction_changes_site_tables = False
 			frappe.client_cache.delete_value(SITE_TABLES_KEY)
 		if query_type in DDL_QUERY_TYPES:
+			if not self._transaction_has_schema_changes:
+				# other connections see the new schema only after the commit
+				self.after_commit.add(lambda: frappe.client_cache.delete_keys("table_columns::*"))
 			self._transaction_has_schema_changes = True
 		elif query_type == "commit":
 			self._transaction_has_schema_changes = False
@@ -1261,6 +1263,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 				doctype, fields, values, ignore_duplicates=ignore_duplicates, chunk_size=chunk_size
 			)
 
+		frappe.qb.validate_doctype(doctype)
 		table_name = get_table_name(doctype)
 		copy_sql = sql.SQL("COPY {}.{} ({}) FROM STDIN").format(
 			sql.Identifier(self.db_schema),
@@ -1273,13 +1276,19 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		for python_type, dumper in COPY_DUMPERS.items():
 			cursor.adapters.register_dumper(python_type, dumper)
 		integer_positions = self._get_integer_positions(table_name, fields)
+		query = copy_sql.as_string(self._conn)
 		try:
 			for chunk in batched(values, chunk_size, strict=False):
+				self.check_transaction_status(query, "insert")
 				with cursor.copy(copy_sql) as copy:
 					for row in chunk:
 						copy.write_row(_integral_floats_as_ints(row, integer_positions))
-				# COPY bypasses `sql`, so count each chunk as one write, like an INSERT
-				self.transaction_writes += 1
+		except Exception as e:
+			if self.is_deadlocked(e):
+				raise frappe.QueryDeadlockError(e) from e
+			if self.is_timedout(e):
+				raise frappe.QueryTimeoutError(e) from e
+			raise
 		finally:
 			cursor.close()
 
@@ -1302,13 +1311,26 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 
 	def _get_integer_positions(self, table_name: str, fields: list[str]) -> set[int]:
 		"""Positions of `fields` that are integer columns, where COPY needs 1.0 sent as 1."""
+		integer_columns = self._get_integer_columns(table_name)
+		return {position for position, field in enumerate(fields) if field in integer_columns}
+
+	def _get_integer_columns(self, table_name: str) -> list[str]:
+		"""Cached until a schema change commits. Not cached while this transaction changes the schema."""
+		key = f"table_columns::{self.db_schema}::{table_name}::integer"
+		use_cache = not self._transaction_has_schema_changes
+		if use_cache and (integer_columns := frappe.client_cache.get_value(key)) is not None:
+			return integer_columns
+
 		integer_columns = self.sql(
 			"""SELECT column_name FROM information_schema.columns
 			WHERE table_schema = %s AND table_name = %s AND data_type IN ('smallint', 'integer', 'bigint')""",
 			(self.db_schema, table_name),
 			pluck=True,
 		)
-		return {position for position, field in enumerate(fields) if field in integer_columns}
+		# a missing table has none, and every doctype table has integer columns
+		if use_cache and integer_columns:
+			frappe.client_cache.set_value(key, integer_columns)
+		return integer_columns
 
 
 def _integral_floats_as_ints(row, integer_positions):
@@ -1324,26 +1346,24 @@ def _integral_floats_as_ints(row, integer_positions):
 
 def modify_query(query):
 	""" "Modifies query according to the requirements of postgres"""
+	return _modify_query(str(query), is_multitenant())
+
+
+# Values are bound separately, so the same query text repeats across requests. A cell site's
+# query gets the tenant column in its unique keys and conflict targets, so the cache keys on that too.
+@lru_cache(maxsize=1024)
+def _modify_query(query: str, multitenant: bool) -> str:
 	# replace ` with " only where a backtick delimits an identifier
-	query = convert_backtick_identifiers(str(query))
+	query = convert_backtick_identifiers(query)
 	query = replace_locate_with_strpos(query)
-	# MySQL REGEXP operator -> postgres case-insensitive regex match
-	query = REGEXP_PATTERN.sub(_replace_regexp_operator, query)
+	query = MYSQL_SYNTAX_PATTERN.sub(_rewrite_mysql_syntax, query)
 	# select from requires ""
 	query = FROM_TAB_PATTERN.sub(r'from "tab\1"', query)
-	if is_multitenant():
+	if multitenant:
 		query = ON_CONFLICT_PATTERN.sub(_prefix_conflict_target, query)
 		if "unique" in query.lower():
 			query = UNIQUE_KEY_PATTERN.sub(_prefix_unique_key, query)
-
-	# only find int (with/without signs), ignore decimals (with/without signs), ignore hashes (which start with numbers),
-	# drop .0 from decimals and add quotes around them
-	#
-	# >>> query = "c='abcd' , a >= 45, b = -45.0, c =   40, d=4500.0, e=3500.53, f=40psdfsd, g=9092094312, h=12.00023"
-	# >>> re.sub(r"([=><]+)\s*([+-]?\d+)(\.0)?(?![a-zA-Z\.\d])", r"\1 '\2'", query)
-	# 	"c='abcd' , a >= '45', b = '-45', c = '40', d= '4500', e=3500.53, f=40psdfsd, g= '9092094312', h=12.00023
-
-	return PG_TRANSFORM_PATTERN.sub(_quote_compared_number, query)
+	return query
 
 
 def check_single_statement(query: str, standard_strings: bool) -> None:

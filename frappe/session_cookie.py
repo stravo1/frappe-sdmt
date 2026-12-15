@@ -31,11 +31,13 @@ def cookie_name(key: str) -> str:
 	return session_cookie_name() if key == SESSION_COOKIE else key
 
 
-def cookie_path(name: str) -> str:
+def cookie_path(name: str, path: str | None = "/") -> str:
+	"""The path a cookie gets in the browser: its own path, under the edge's path for the site."""
 	if name.startswith(HOST_PREFIX):
 		return "/"  # required for a __Host- cookie
-	path = _request_header("X-Frappe-Cookie-Path")
-	return path if _PATH.match(path) else "/"
+	path = path or "/"
+	site_path = _request_header("X-Frappe-Cookie-Path")
+	return site_path + path.lstrip("/") if _PATH.match(site_path) else path
 
 
 def must_be_secure(name: str) -> bool:
