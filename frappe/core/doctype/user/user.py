@@ -217,11 +217,15 @@ class User(Document):
 	def autoname(self):
 		if self.get("is_admin") or self.get("is_guest"):
 			self.name = self.first_name
-		elif frappe.in_test and self._email_as_id_in_test():
+		elif self._email_as_id():
 			self.email = self.email.strip().lower()
 			self.name = self.email
 		elif self.meta.autoname != "hash":
 			self.name = make_autoname("hash", self.doctype)
+
+	def _email_as_id(self) -> bool:
+		"""Whether a new user gets their email as ID: as the tests ask in tests, as the site's apps ask otherwise."""
+		return self._email_as_id_in_test() if frappe.in_test else email_as_user_id()
 
 	def _email_as_id_in_test(self) -> bool:
 		if self.flags.email_as_id:
@@ -832,9 +836,11 @@ class User(Document):
 			throw(_("{0} is already another user's email.").format(frappe.bold(user_id)))
 
 	def validate_email_domain(self, email):
-		"""Users other than Administrator and Guest can't get an email on the reserved `.invalid` domain."""
+		"""Users other than Administrator and Guest can't get an email on the reserved `.invalid` domain, unless
+		the code that saves one sets `flags.allow_invalid_email_domain` for an account that must never get mail
+		(frappe-sdmt: frappe.page's support account)."""
 		# skipped in tests, which may use `.invalid` addresses
-		if frappe.in_test or self.name in STANDARD_USERS:
+		if frappe.in_test or self.name in STANDARD_USERS or self.flags.allow_invalid_email_domain:
 			return
 
 		if email.endswith(".invalid"):
@@ -1156,6 +1162,13 @@ class User(Document):
 
 		networks = validate_ip_networks(self.get_restricted_ip_list())
 		self.restrict_ip = ", ".join(str(network) for network in networks)
+
+
+def email_as_user_id() -> bool:
+	"""Whether a site keeps new users' email as their ID, like users created before v17: when any installed
+	app sets `email_as_user_id` in hooks, as an app whose code or data names users by their email must.
+	Otherwise new users get random IDs. Tests follow `email_as_user_id_in_tests` instead."""
+	return any(frappe.get_hooks("email_as_user_id"))
 
 
 def email_as_user_id_in_tests() -> bool:

@@ -1200,6 +1200,16 @@ class TestUserEmailHelpers(IntegrationTestCase):
 			with self.assertRaises(frappe.ValidationError):
 				user.save()
 
+	def test_an_account_that_must_never_get_mail_may_take_an_invalid_domain_email(self):
+		toggle_test_mode(False)
+		self.addCleanup(toggle_test_mode, True)
+
+		user = frappe.get_doc(doctype="User", email="_test_no_mail@example.invalid", first_name="No Mail")
+		user.flags.allow_invalid_email_domain = True
+		user.insert()
+		self.addCleanup(frappe.delete_doc, "User", user.name, force=True)
+		self.assertEqual(frappe.db.get_value("User", user.name, "email"), "_test_no_mail@example.invalid")
+
 	def test_email_patch_resets_a_standard_users_email_that_a_users_id_has(self):
 		from frappe.patches.v16_0.set_user_email_from_name import execute
 
@@ -1286,6 +1296,27 @@ class TestUserEmailHelpers(IntegrationTestCase):
 			self.assertFalse(email_as_user_id_in_tests())
 		with patch("frappe.get_hooks", return_value=[True]):
 			self.assertTrue(email_as_user_id_in_tests())
+
+	def test_email_as_user_id_when_any_installed_app_sets_it(self):
+		from frappe.core.doctype.user.user import email_as_user_id
+
+		with patch("frappe.get_hooks", return_value=[]):
+			self.assertFalse(email_as_user_id())
+		with patch("frappe.get_hooks", return_value=[True]):
+			self.assertTrue(email_as_user_id())
+
+	def test_a_site_user_id_follows_email_as_user_id(self):
+		def new_user_id(email_as_id: bool) -> str:
+			user = frappe.new_doc("User", email=" _Test_Site_ID@example.com ", first_name="_Test")
+			with (
+				patch.object(frappe, "in_test", False),
+				patch("frappe.core.doctype.user.user.email_as_user_id", return_value=email_as_id),
+			):
+				user.set_new_name()
+			return user.name
+
+		self.assertEqual(new_user_id(True), "_test_site_id@example.com")
+		self.assertNotIn("@", new_user_id(False))
 
 	def test_test_user_id_follows_email_as_user_id_in_tests(self):
 		with patch("frappe.core.doctype.user.user.email_as_user_id_in_tests", return_value=False):
