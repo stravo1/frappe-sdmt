@@ -99,10 +99,16 @@ subscriber.on("error", (err) => console.warn("realtime: redis error", err.messag
 
 let uds = conf.socketio_uds;
 let port = conf.socketio_port;
-server.listen(uds || port, () => {
+let host = conf.socketio_host;
+const on_listen = () => {
 	if (uds) {
 		console.log(`Realtime service listening on UDS: ${uds}`);
 	} else {
-		console.log(`Realtime service listening on: ws://0.0.0.0:${port}`);
+		console.log(`Realtime service listening on: ws://${host}:${port}`);
 	}
-});
+};
+if (uds) {
+	server.listen(uds, on_listen);
+} else {
+	server.listen(port, host, on_listen);
+}

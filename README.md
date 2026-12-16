@@ -39,6 +39,19 @@ Rules and limits:
 - Apps must follow the app contract: for example, no module-level caches of site data, no DDL at runtime, and no schema-qualified SQL.
 - A Redis cache hash has one TTL, so frappe-sdmt runs on the Redis 7.0 of Ubuntu and Debian.
 
+### Set up a bench
+
+What a server needs, apart from Frappe's usual packages:
+
+- **Python 3.14** (`requires-python = ">=3.14,<3.15"`). Ubuntu 24.04 has 3.12, so install 3.14 with [uv](https://docs.astral.sh/uv/) (`uv python install 3.14`) and give its path to `bench init --python`.
+- **The MySQL client headers**, also when every site is on Postgres. frappe-sdmt still installs `mysqlclient`, which builds from source. On Ubuntu and Debian: `apt install default-libmysqlclient-dev pkg-config`.
+- **Node 24** or later (`engines` in `package.json`).
+- **Postgres 16** for cells, and **Redis 7.0** (see above).
+
+To use a branch of this repository: `bench init --frappe-path https://github.com/stravo1/frappe-sdmt --frappe-branch <branch> --python <path to python3.14> <bench>`.
+
+The Socket.IO server listens on `127.0.0.1` (Frappe listens on every interface). The proxy in front of it, on the same server, is the public side. If the proxy runs on another host or container, set `socketio_host` in `common_site_config.json` (or `FRAPPE_SOCKETIO_HOST`) to `0.0.0.0`.
+
 [pilot-sdmt](https://github.com/stravo1/pilot-sdmt) manages the cells, and [builder-sdmt](https://github.com/stravo1/builder-sdmt) is Builder made ready for cells.
 
 ## Frappe Framework
