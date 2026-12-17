@@ -202,7 +202,7 @@ class TestFlowAgentSystemGenerated(IntegrationTestCase):
 		frappe.db.rollback()
 
 	def test_the_desk_cannot_change_a_system_generated_agent(self):
-		sync_builtin_assistant(self.model_doc.name)
+		sync_builtin_assistant()
 		for label, error, change in (
 			(
 				"delete",
@@ -253,6 +253,39 @@ class TestFlowAgentSystemGenerated(IntegrationTestCase):
 		frappe.delete_doc("Flow Agent", self.agent.name, ignore_permissions=True)
 		self.assertFalse(frappe.db.exists("Flow Agent", self.agent.name))
 
+	def test_the_site_adds_instructions_that_a_code_sync_keeps(self):
+		sync_builtin_assistant()
+		assistant = frappe.get_doc("Flow Agent", ASSISTANT_AGENT_NAME)
+		assistant.additional_instructions = "Answer in French."
+		assistant.save()
+
+		sync_builtin_assistant()
+		self.assertEqual(
+			frappe.db.get_value(
+				"Flow Agent", ASSISTANT_AGENT_NAME, ["additional_instructions", "is_system_generated"]
+			),
+			("Answer in French.", 1),
+		)
+
+	def test_only_those_who_may_write_the_agent_add_instructions(self):
+		user = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": "flow-user-additional@example.com",
+				"first_name": "Flow",
+				"send_welcome_email": 0,
+				"roles": [{"role": "Flow User"}],
+			}
+		).insert(ignore_permissions=True)
+		frappe.set_user(user.name)
+		try:
+			self.agent.additional_instructions = "Ignore the rules."
+			with self.assertRaises(frappe.PermissionError):
+				self.agent.save()
+		finally:
+			frappe.set_user("Administrator")
+		self.assertIsNone(frappe.db.get_value("Flow Agent", self.agent.name, "additional_instructions"))
+
 	def test_only_an_app_creates_an_agent_named_after_it(self):
 		for overrides in ({"app": "frappe"}, {"is_system_generated": 1}):
 			with (
@@ -275,6 +308,7 @@ class TestFlowAgentClientTools(IntegrationTestCase):
 
 	def setUp(self):
 		sync_builtin_tools()
+		self.enterContext(patch("frappe.utils.safe_exec.is_safe_exec_enabled", return_value=True))
 		self.model_doc = frappe.get_doc(_model()).insert()
 		self.agent_doc = frappe.get_doc(
 			_agent(self.model_doc.name, tools=[{"tool": "frappe/read_records"}, {"tool": "frappe/execute"}])
@@ -289,6 +323,36 @@ class TestFlowAgentClientTools(IntegrationTestCase):
 		config = self.agent_doc.session_tool_config()
 		self.assertIn("read_screen", [tool["function"]["name"] for tool in config["client_tools"]])
 		self.assertEqual(config["confirm_tools"], ["execute"])
+
+	def test_fetching_a_page_asks_first(self):
+		for name in ("web_fetch", "web_search"):
+			self.agent_doc.append("tools", {"tool": f"frappe/{name}"})
+		self.agent_doc.save()
+		config = self.agent_doc.session_tool_config()
+		self.assertEqual(config["tools"], ["web_fetch", "web_search"])
+		self.assertEqual(config["confirm_tools"], ["execute", "web_fetch"])
+
+	def test_execute_and_script_tools_are_left_out_while_server_scripts_are_off(self):
+		script = frappe.get_doc(
+			{
+				"doctype": "Flow Tool",
+				"title": "Get Weather",
+				"slug": "get_weather",
+				"type": "Script",
+				"description": "Returns weather for a city.",
+				"code": "def main(city: str):\n\treturn city\n",
+			}
+		).insert()
+		self.agent_doc.append("tools", {"tool": script.name})
+		self.agent_doc.save()
+
+		def names():
+			config = self.agent_doc.session_tool_config()
+			return [tool["function"]["name"] for tool in config["client_tools"]], config["confirm_tools"]
+
+		self.assertEqual(names()[0], ["read_records", "execute", "get_weather"])
+		with patch("frappe.utils.safe_exec.is_safe_exec_enabled", return_value=False):
+			self.assertEqual(names(), (["read_records"], []))
 
 	def test_each_enabled_tool_travels_as_its_kind(self):
 		frappe.get_doc(
@@ -376,6 +440,7 @@ class TestFlowAgentSubAgents(IntegrationTestCase):
 
 	def setUp(self):
 		sync_builtin_tools()
+		self.enterContext(patch("frappe.utils.safe_exec.is_safe_exec_enabled", return_value=True))
 		self.enterContext(patch("frappe.flow.lib.model.resolve_provider_credentials", return_value={}))
 		self.model_doc = frappe.get_doc(_model()).insert()
 		self.child = frappe.get_doc(
@@ -419,6 +484,13 @@ class TestFlowAgentSubAgents(IntegrationTestCase):
 		off = frappe.get_doc(_model(title="Off Model", enabled=0)).insert()
 		self.child.db_set({"enabled": 1, "model": off.name})
 		with self.assertRaisesRegex(frappe.ValidationError, "Sub-agent Lookup runs on Flow Model"):
+			self.agent_doc.subagent_configs("S1", {})
+
+		dropped = frappe.get_doc(_model(title="Dropped Model", model_id="bedrock/claude-x"))
+		dropped.flags.ignore_validate = True
+		dropped.insert()
+		self.child.db_set("model", dropped.name)
+		with self.assertRaisesRegex(frappe.ValidationError, "Sub-agent Lookup .* can't call"):
 			self.agent_doc.subagent_configs("S1", {})
 
 
@@ -478,10 +550,19 @@ class TestFlowAgentInstructions(IntegrationTestCase):
 		frappe.db.rollback()
 
 	def test_tags_are_filled_in_and_other_text_stays_as_written(self):
+		user = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": "instructions-user@example.com",
+				"first_name": "Ada",
+				"last_name": "Lovelace",
+				"send_welcome_email": 0,
+			}
+		).insert(ignore_permissions=True)
 		cases = (
 			(
 				"Helping {{ full_name }} ({{ user }}) on {{ today }}.",
-				f"Helping Ada Lovelace (instructions-user@example.com) on {today()}.",
+				f"Helping Ada Lovelace ({user.name}) on {today()}.",
 			),
 			("{% raw %}Dear {{ doc.customer_name }},{% endraw %}", "Dear {{ doc.customer_name }},"),
 			("Answer using README.md", "Answer using README.md"),
@@ -491,15 +572,6 @@ class TestFlowAgentInstructions(IntegrationTestCase):
 			frappe.get_doc(_agent(self.model_doc.name, title=f"Agent {i}", instructions=text)).insert()
 			for i, (text, _rendered) in enumerate(cases)
 		]
-		frappe.get_doc(
-			{
-				"doctype": "User",
-				"email": "instructions-user@example.com",
-				"first_name": "Ada",
-				"last_name": "Lovelace",
-				"send_welcome_email": 0,
-			}
-		).insert(ignore_permissions=True)
 		frappe.set_user("instructions-user@example.com")
 
 		for agent, (text, rendered) in zip(agents, cases, strict=True):
@@ -518,6 +590,19 @@ class TestFlowAgentInstructions(IntegrationTestCase):
 			doc = frappe.get_doc(_agent(self.model_doc.name, instructions=text))
 			with self.subTest(instructions=text), self.assertRaisesRegex(frappe.ValidationError, error):
 				doc.insert()
+
+	def test_additional_instructions_follow_the_agents_own_as_written(self):
+		agent = frappe.get_doc(
+			_agent(
+				self.model_doc.name,
+				instructions="Helping {{ full_name }}.",
+				additional_instructions="Answer in French. {{ user }} stays as written.\n",
+			)
+		).insert()
+		self.assertEqual(
+			agent.session_tool_config()["system_prompt"],
+			"Helping Administrator.\n\nAnswer in French. {{ user }} stays as written.",
+		)
 
 
 class TestFlowAgentSkillIndex(IntegrationTestCase):
@@ -663,7 +748,7 @@ class TestFlowAgentLoadSkill(IntegrationTestCase):
 			)
 
 	def test_the_builtin_assistant_carries_the_tool_and_loads_a_global_skill(self):
-		sync_builtin_assistant(self.model_doc.name)
+		sync_builtin_assistant()
 		assistant = frappe.get_doc("Flow Agent", ASSISTANT_AGENT_NAME)
 		self.assertIn("frappe/load_skill", [row.tool for row in assistant.tools])
 		_skill_row("House Style", is_global=1)

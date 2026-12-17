@@ -18,7 +18,7 @@ Building or editing a Studio app or page, rather than Studio itself: read
    - Choose clean code over clever code.
    - Write object oriented code as much as possible.
    - The size limits below are preferences, not quotas. Follow existing patterns and split code by responsibility.
-   - Keep function sizes small, ideally 10 lines.
+   - Keep functions small. Split one only when a part has its own job or is reused.
    - Write the main code/function first and write helper functions/building blocks below it in the order of usage.
    - Keep files small, upto 500 lines
    - Keep directories or module small, fewer than 15 files.
@@ -38,6 +38,7 @@ Building or editing a Studio app or page, rather than Studio itself: read
    - Use standard API as much as possible. Studio apps should render, route, and fail like a normal Vue app. Reuse the names and shapes of the library you wrap (for example `createRouter` options, and `extendRoute` from Vue Router's file-based routing).
    - If a fix belongs in frappe-ui or framework-ui, do not patch it in Studio. Suggest or make the fix in the respective project.
 4. **Frontend Development:**
+   - `frontend/src/runtime` holds the code that renders an app: the renderer, blocks, page scope, their stores and their types. Runtime code must not import from the rest of `src`. `vite/tests/runtimeBoundary.test.mjs` fails if it does.
    - Rely on `frappe-ui` components (e.g., buttons, dialogs, inputs) instead of building them from scratch (installed at `frontend/node_modules/frappe-ui`)
    - Use Tailwind CSS for styling. Avoid writing raw CSS (`.css` files or `<style>` blocks) unless absolutely necessary. Use espresso tokens only for colors and check dark mode after every UI change.
    - Use icon classes (`<span class="lucide-name">`) instead of importing icon components.

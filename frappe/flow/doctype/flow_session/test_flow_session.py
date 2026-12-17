@@ -8,9 +8,10 @@ from flow_harness.session.config import SessionConfig
 
 import frappe
 from frappe.flow.daemon import lifecycle
-from frappe.flow.daemon.client import DaemonClient, DaemonError
+from frappe.flow.daemon.client import DaemonClient, DaemonDown, DaemonError
 from frappe.flow.doctype.flow_session.flow_session import FlowSession
 from frappe.flow.doctype.flow_session_attachment.test_flow_session_attachment import png_bytes
+from frappe.flow.lib.session import FlowServerDown
 from frappe.flow.memory import store as memory_store
 from frappe.flow.permissions import FLOW_USER_ROLE
 from frappe.flow.tests.test_fake_daemon import TITLE, FakeDaemon, pause
@@ -28,6 +29,16 @@ def _insert_agent() -> str:
 		{"doctype": "Flow Agent", "title": "Purge Test Agent", "model": model.name, "instructions": "x"}
 	).insert()
 	return agent.name
+
+
+def _txt_file(content: str) -> str:
+	return (
+		frappe.get_doc(
+			{"doctype": "File", "file_name": f"{content}.txt", "content": content, "is_private": 1}
+		)
+		.insert(ignore_permissions=True)
+		.name
+	)
 
 
 class TestFlowSession(IntegrationTestCase):
@@ -80,20 +91,85 @@ class TestClearOldLogs(IntegrationTestCase):
 	def tearDown(self):
 		frappe.db.rollback()
 
-	def _session_with_run(self, *, age_days: int) -> tuple[str, str, str]:
+	def _session_with_run(self, *, age_days: int, source: str = "Trigger") -> tuple[str, str, str]:
 		f = frappe.get_doc({"doctype": "File", "file_name": "f.txt", "content": "x", "is_private": 1}).insert(
 			ignore_permissions=True
 		)
-		session = frappe.get_doc({"doctype": "Flow Session", "agent": self.agent, "title": "chat"})
+		session = frappe.get_doc(
+			{"doctype": "Flow Session", "agent": self.agent, "title": "chat", "source": source}
+		)
 		session.append("messages", {"role": "user", "content": "hi"})
 		session.append("attachments", {"file": f.name, "file_name": "f.txt", "file_size": 1})
 		session.insert(ignore_permissions=True)
+		# attached to the chat, as a send does
+		frappe.db.set_value(
+			"File",
+			f.name,
+			{"attached_to_doctype": "Flow Session", "attached_to_name": session.name},
+			update_modified=False,
+		)
 		run = frappe.get_doc(
 			{"doctype": "Flow Run", "session": session.name, "source": "Manual", "status": "Completed"}
 		).insert(ignore_permissions=True)
 		old = frappe.utils.add_days(frappe.utils.now(), -age_days)
 		frappe.db.set_value("Flow Session", session.name, "modified", old, update_modified=False)
 		return session.name, run.name, f.name
+
+	def test_a_persons_chats_are_kept(self):
+		chat, run, file = self._session_with_run(age_days=1000, source="Manual")
+
+		FlowSession.clear_old_logs(days=30)
+
+		self.assertTrue(frappe.db.exists("Flow Session", chat))
+		self.assertTrue(frappe.db.exists("Flow Run", run))
+		self.assertTrue(frappe.db.exists("File", file))
+		self.server_delete.assert_not_called()
+
+	def test_a_persons_chat_idle_past_its_agents_retention_is_purged(self):
+		frappe.db.set_value("Flow Agent", self.agent, "session_retention_days", 7)
+		old, old_run, _ = self._session_with_run(age_days=10, source="Manual")
+		recent, _, _ = self._session_with_run(age_days=3, source="Manual")
+		# another agent's chat keeps to Log Settings
+		self.agent = (
+			frappe.copy_doc(frappe.get_doc("Flow Agent", self.agent))
+			.update({"title": "No Retention Agent", "session_retention_days": 0})
+			.insert()
+			.name
+		)
+		other, _, _ = self._session_with_run(age_days=10, source="Manual")
+
+		FlowSession.clear_old_logs(days=30)
+
+		self.assertFalse(frappe.db.exists("Flow Session", old))
+		self.assertFalse(frappe.db.exists("Flow Run", old_run))
+		self.assertTrue(frappe.db.exists("Flow Session", recent))
+		self.assertTrue(frappe.db.exists("Flow Session", other))
+
+	def test_a_chat_used_since_the_purge_picked_it_is_kept(self):
+		frappe.db.set_value("Flow Agent", self.agent, "session_retention_days", 7)
+		chat, run, _ = self._session_with_run(age_days=10, source="Manual")
+		create_batch = frappe.utils.create_batch
+
+		def used_once_picked(names, size):
+			self.assertIn(chat, names)
+			frappe.db.set_value("Flow Session", chat, "modified", frappe.utils.now(), update_modified=False)
+			return create_batch(names, size)
+
+		with patch("frappe.utils.create_batch", side_effect=used_once_picked):
+			FlowSession.clear_old_logs(days=30)
+
+		self.assertTrue(frappe.db.exists("Flow Session", chat))
+		self.assertTrue(frappe.db.exists("Flow Run", run))
+		self.server_delete.assert_not_called()
+
+	def test_a_guests_old_chat_is_purged(self):
+		chat, run, _ = self._session_with_run(age_days=100, source="Manual")
+		frappe.db.set_value("Flow Session", chat, "owner", "Guest", update_modified=False)
+
+		FlowSession.clear_old_logs(days=30)
+
+		self.assertFalse(frappe.db.exists("Flow Session", chat))
+		self.assertFalse(frappe.db.exists("Flow Run", run))
 
 	def test_old_session_and_linked_run_and_messages_are_purged(self):
 		old_session, old_run, old_file = self._session_with_run(age_days=100)
@@ -122,6 +198,85 @@ class TestClearOldLogs(IntegrationTestCase):
 		self.assertFalse(frappe.db.exists("Notification Log", {"document_name": old_session}))
 		self.assertFalse(frappe.db.exists("File", old_file))
 		self.server_delete.assert_called_once_with(old_session)
+
+	def test_memories_from_a_deleted_chat_can_still_be_saved(self):
+		self.enterContext(patch("frappe.flow.memory.store.sync"))
+		purged, purged_run, _ = self._session_with_run(age_days=100)
+		deleted, deleted_run, _ = self._session_with_run(age_days=1)
+		memories = [
+			frappe.get_doc(
+				{"doctype": "Flow Agent Memory", "agent": self.agent, "content": "x", "source_run": run}
+			).insert()
+			for run in (purged_run, deleted_run)
+		]
+
+		FlowSession.clear_old_logs(days=30)
+		frappe.delete_doc("Flow Session", deleted, ignore_permissions=True)
+
+		self.assertFalse(frappe.db.exists("Flow Session", purged))
+		for memory in memories:
+			memory.reload()
+			memory.content = "Fiscal year starts in April."
+			memory.save()
+			self.assertIsNone(memory.source_run)
+
+	def test_memory_links_are_cleared_by_name(self):
+		# an update by the unindexed source_run would lock every memory
+		self.enterContext(patch("frappe.flow.memory.store.sync"))
+		session, run, _ = self._session_with_run(age_days=1)
+		memory = frappe.get_doc(
+			{"doctype": "Flow Agent Memory", "agent": self.agent, "content": "x", "source_run": run}
+		).insert()
+		with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as sql:
+			frappe.delete_doc("Flow Session", session, ignore_permissions=True)
+		queries = [str(c.args[0]).lower() for c in sql.call_args_list]
+		[update] = [q for q in queries if q.startswith("update") and "tabflow agent memory" in q]
+		self.assertRegex(update, r"where [`\"]name[`\"] in")
+		self.assertIsNone(frappe.db.get_value("Flow Agent Memory", memory.name, "source_run"))
+
+	def test_purge_locks_the_chats_before_their_rows(self):
+		# the order a sync takes, else the two can deadlock
+		if frappe.db.db_type == "sqlite":
+			self.skipTest("SQLite has no row locks")
+		self._session_with_run(age_days=100)
+		with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as sql:
+			FlowSession.clear_old_logs(days=30)
+		queries = [str(c.args[0]).lower() for c in sql.call_args_list]
+		lock = next(i for i, q in enumerate(queries) if "for update" in q and "tabflow session" in q)
+		delete = next(i for i, q in enumerate(queries) if q.startswith("delete") and "tabflow run" in q)
+		self.assertLess(lock, delete)
+
+	def test_purge_deletes_only_the_chats_own_files(self):
+		old_session, _, own_file = self._session_with_run(age_days=100)
+		theirs = _txt_file("theirs")
+		frappe.db.set_value("File", theirs, "owner", "test@example.com", update_modified=False)
+		# the owner can put any file in the rows
+		doc = frappe.get_doc("Flow Session", old_session)
+		doc.append("attachments", {"file": theirs, "file_name": "theirs.txt", "file_size": 1})
+		doc.save(ignore_permissions=True)
+		old = frappe.utils.add_days(frappe.utils.now(), -100)
+		frappe.db.set_value("Flow Session", old_session, "modified", old, update_modified=False)
+
+		FlowSession.clear_old_logs(days=30)
+
+		self.assertFalse(frappe.db.exists("Flow Session", old_session))
+		self.assertFalse(frappe.db.exists("File", own_file))
+		self.assertTrue(frappe.db.exists("File", theirs))
+
+	def test_purge_skips_a_chat_still_running_and_deletes_the_rest(self):
+		chats = dict(self._session_with_run(age_days=100)[:2] for _ in range(2))
+		# the first one the purge reaches is still running, so it must go on past it
+		self.server_delete.side_effect = [
+			DaemonError(409, "cannot delete a session with an active run"),
+			None,
+		]
+		FlowSession.clear_old_logs(days=30)
+
+		busy, idle = (call.args[0] for call in self.server_delete.call_args_list)
+		self.assertTrue(frappe.db.exists("Flow Session", busy))
+		self.assertTrue(frappe.db.exists("Flow Run", chats[busy]))
+		self.assertFalse(frappe.db.exists("Flow Session", idle))
+		self.assertFalse(frappe.db.exists("Flow Run", chats[idle]))
 
 	def test_purge_waits_for_the_flow_server_and_keeps_what_is_still_in_use(self):
 		old_session, old_run, _ = self._session_with_run(age_days=100)
@@ -271,6 +426,39 @@ class TestFlowSessionOnTheServer(IntegrationTestCase):
 		self.session.chat("hello there")
 		self.assertEqual(self.calls("run")[-1], ("run", self.session.name, "hello there"))
 
+	def test_chat_tells_the_date_once_the_prompts_date_may_be_stale(self):
+		started = "2026-11-23 09:00:00"
+		self.session.db_set("creation", started, update_modified=False)
+		with self.freeze_time("2026-11-23 18:00:00"):
+			self.session.chat("same day")
+		self.assertEqual(self.calls("run")[-1], ("run", self.session.name, "same day"))
+		with self.freeze_time("2026-11-30 10:00:00"):
+			self.session.chat("a week later")
+		self.assertEqual(
+			self.calls("run")[-1],
+			("run", self.session.name, "a week later\n<today>Today is Monday, 2026-11-30.</today>"),
+		)
+
+	def test_chat_tells_an_owner_in_another_zone_their_own_date(self):
+		zone = "Etc/GMT+12" if frappe.utils.get_system_timezone() != "Etc/GMT+12" else "Etc/GMT-14"
+		owner = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": "today-zone@example.com",
+				"first_name": "Zone",
+				"time_zone": zone,
+				"send_welcome_email": 0,
+			}
+		).insert()
+		self.session.db_set("owner", owner.name, update_modified=False)
+		with self.freeze_time("2026-11-30 12:00:00", is_utc=True):
+			self.session.db_set("creation", frappe.utils.now(), update_modified=False)
+			self.session.chat("hello")
+		date = {"Etc/GMT+12": "Monday, 2026-11-30", "Etc/GMT-14": "Tuesday, 2026-12-01"}[zone]
+		self.assertEqual(
+			self.calls("run")[-1], ("run", self.session.name, f"hello\n<today>Today is {date}.</today>")
+		)
+
 	def test_chat_uploads_images_for_a_vision_model_and_drops_them_when_refused(self):
 		file_doc = frappe.get_doc(
 			{"doctype": "File", "file_name": "pic.png", "content": png_bytes(), "is_private": 1}
@@ -337,6 +525,22 @@ class TestFlowSessionOnTheServer(IntegrationTestCase):
 			doc.db_set("enabled", 1)
 		self.assertEqual(self.calls("run"), [])
 
+	def test_a_chat_whose_model_was_deleted_asks_for_another(self):
+		picked = frappe.get_doc(
+			{"doctype": "Flow Model", "title": "Picked Model", "model_id": "openai/gpt-4o", "enabled": 1}
+		).insert()
+		self.session.db_set("model", picked.name)
+		frappe.delete_doc("Flow Model", picked.name)
+
+		self.session.sync()  # the transcript is still recorded
+		with self.assertRaisesRegex(frappe.ValidationError, "model was deleted"):
+			self.session.chat("hello")
+		self.assertEqual(self.calls("run"), [])
+
+		self.session.set_model(self.model.name)
+		self.session.chat("hello")
+		self.assertEqual(len(self.calls("run")), 1)
+
 	def test_a_server_refusal_is_a_validation_error(self):
 		for error, message in (
 			(DaemonError(400, "attachment 'x' not found"), "400.*not found"),
@@ -352,12 +556,22 @@ class TestFlowSessionOnTheServer(IntegrationTestCase):
 				self.session.chat("hello")
 		self.assertEqual(self.runs(), 0)
 
+	def test_a_server_that_is_down_answers_503_and_nothing_is_recorded(self):
+		with (
+			patch.object(self.daemon, "run", side_effect=DaemonDown(None, "ConnectError")),
+			self.assertRaises(FlowServerDown) as caught,
+		):
+			self.session.chat("hello")
+		self.assertEqual(caught.exception.http_status_code, 503)
+		self.assertEqual(self.runs(), 0)
+
 
 class TestFlowSessionServerConfig(IntegrationTestCase):
 	"""The flow server session a Flow Session describes."""
 
 	def setUp(self):
 		sync_builtin_tools()
+		self.enterContext(patch("frappe.utils.safe_exec.is_safe_exec_enabled", return_value=True))
 		self.enterContext(patch.dict(frappe.local.conf, {"flow_server_secret": "site-token"}))
 		self.enterContext(patch("frappe.flow.lib.model.resolve_provider_credentials", return_value={}))
 		self.model = frappe.get_doc(
@@ -478,8 +692,11 @@ class TestFlowSessionServerConfig(IntegrationTestCase):
 		SessionConfig.model_validate(config)
 		self.assertEqual(config["small_model"]["model"], "openai/gpt-4o-mini")
 		self.assertEqual(config["small_model"]["api_key"], "sk-small")
+		# so does one on a provider Flow dropped
+		small.db_set("model_id", "bedrock/claude-x")
+		self.assertNotIn("small_model", self.config())
 		# a disabled one leaves the side jobs to the chat's model
-		small.db_set("enabled", 0)
+		small.db_set({"model_id": "openai/gpt-4o-mini", "enabled": 0})
 		self.assertNotIn("small_model", self.config())
 
 	def test_the_sites_search_provider_travels_with_its_key(self):
@@ -675,6 +892,13 @@ class TestFlowSessionModelPermission(IntegrationTestCase):
 		frappe.set_user(self.user.name)
 		with self.assertRaises(frappe.PermissionError):
 			session.chat("hello")
+
+	def test_a_session_is_not_inserted_for_an_agent_its_user_may_not_read(self):
+		self.agent.append("roles", {"role": "System Manager"})
+		self.agent.save()
+		frappe.set_user(self.user.name)
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc({"doctype": "Flow Session", "agent": self.agent.name}).insert()
 
 
 class TestFlowServerSessionApprovalModePatch(IntegrationTestCase):

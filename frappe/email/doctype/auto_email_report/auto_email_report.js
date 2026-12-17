@@ -32,7 +32,7 @@ frappe.ui.form.on("Auto Email Report", {
 				frm.set_value("user", frappe.session.user);
 			}
 			if (!frm.doc.email_to) {
-				frm.set_value("email_to", frappe.session.user);
+				frm.set_value("email_to", frappe.session.user_email);
 			}
 		}
 
@@ -60,6 +60,7 @@ frappe.ui.form.on("Auto Email Report", {
 				args: {
 					report_name: frm.doc.report,
 				},
+				type: "GET",
 				callback: function (r) {
 					frappe.dom.eval(r.message.script);
 					if (r.message.validate_filters) {
@@ -180,6 +181,9 @@ frappe.ui.form.on("Auto Email Report", {
 				(f) => !(f.hidden == 1 && f.reqd == 1)
 			);
 			table.on("click", function () {
+				if (reference_report.onload && !frappe.views.QueryReport) {
+					return frappe.views.load_reports().then(() => table.trigger("click"));
+				}
 				dialog = new frappe.ui.Dialog({
 					fields: dialog_filter_fields,
 					primary_action: function (values) {

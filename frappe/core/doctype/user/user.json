@@ -1,7 +1,7 @@
 {
  "actions": [],
  "allow_import": 1,
- "allow_rename": 1,
+ "autoname": "hash",
  "creation": "2022-01-10 17:29:51.672911",
  "description": "Someone who can log in to your site.",
  "doctype": "DocType",
@@ -57,7 +57,6 @@
   "dock_mode",
   "list_settings_section",
   "bulk_actions",
-  "list_sidebar",
   "view_switcher",
   "form_settings_section",
   "form_sidebar",
@@ -140,12 +139,15 @@
   {
    "fieldname": "email",
    "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
    "label": "Email",
    "no_copy": 1,
    "oldfieldname": "email",
    "oldfieldtype": "Data",
    "options": "Email",
-   "reqd": 1
+   "reqd": 1,
+   "unique": 1
   },
   {
    "fieldname": "first_name",
@@ -177,7 +179,8 @@
    "in_global_search": 1,
    "in_standard_filter": 1,
    "label": "Full Name",
-   "read_only": 1
+   "read_only": 1,
+   "search_index": 1
   },
   {
    "bold": 1,
@@ -531,7 +534,7 @@
    "permlevel": 1
   },
   {
-   "description": "Restrict user from this IP address only. Multiple IP addresses can be added by separating with commas. Also accepts partial IP addresses like (111.111.111)",
+   "description": "Allow this user to log in only from these networks, in CIDR notation. Separate multiple networks with commas, e.g. 10.0.0.0/24, 203.0.113.7/32, 2001:db8::/32. A single address is saved as /32 (IPv4) or /128 (IPv6).",
    "fieldname": "restrict_ip",
    "fieldtype": "Small Text",
    "label": "Restrict IP",
@@ -821,12 +824,6 @@
   },
   {
    "default": "1",
-   "fieldname": "list_sidebar",
-   "fieldtype": "Check",
-   "label": "Show sidebar"
-  },
-  {
-   "default": "1",
    "fieldname": "bulk_actions",
    "fieldtype": "Check",
    "label": "Allow bulk actions",
@@ -904,6 +901,7 @@
  "icon": "user-round",
  "idx": 413,
  "image_field": "user_image",
+ "link_display_mode": "Search",
  "links": [
   {
    "group": "Profile",
@@ -952,10 +950,11 @@
   }
  ],
  "make_attachments_public": 1,
- "modified": "2026-10-01 00:45:05.600707",
+ "modified": "2026-12-15 03:35:48.316362",
  "modified_by": "Administrator",
  "module": "Core",
  "name": "User",
+ "naming_rule": "Random",
  "owner": "Administrator",
  "permissions": [
   {
@@ -985,9 +984,10 @@
  "quick_entry": 1,
  "route": "user",
  "row_format": "Dynamic",
- "search_fields": "full_name",
+ "search_fields": "full_name,email",
  "show_image_in_link": 1,
  "show_name_in_global_search": 1,
+ "show_title_field_in_link": 1,
  "sort_field": "creation",
  "sort_order": "DESC",
  "states": [],

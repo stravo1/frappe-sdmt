@@ -2,8 +2,13 @@
 # License: MIT. See LICENSE
 
 import json
+import os
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import responses
+from flow_harness.model import ProviderError
 
 import frappe
 from frappe.flow import ToolContext
@@ -17,6 +22,7 @@ from frappe.flow.knowledge.extract import (
 	_extract_pdf,
 	_extract_pdf_page,
 	_extract_xlsx,
+	_render_page_png,
 	_render_rich_text,
 	_validate_public_url,
 	extract,
@@ -24,9 +30,17 @@ from frappe.flow.knowledge.extract import (
 from frappe.flow.knowledge.ingest import ingest_source, reconcile_source, sync_due_sources
 from frappe.flow.knowledge.retriever import retrieve, retrieve_attachments
 from frappe.tests import IntegrationTestCase
+from frappe.utils import add_to_date, get_files_path
 
 DIM = 4
 CTX = ToolContext(session_id="test", agent="Test Agent", user="Administrator")
+
+
+def _store_ids() -> set[int]:
+	if not store.table_exists():
+		return set()
+	with store._connect() as db:
+		return {row[0] for row in db.execute("select id from chunks")}
 
 
 def _rows():
@@ -66,6 +80,73 @@ class TestKnowledgeStore(IntegrationTestCase):
 		store.ensure_table_for_dimension(DIM)
 		store.add(_rows())
 
+	def test_the_store_is_outside_the_files_folder(self):
+		# any user can add a File row for a file there and download it
+		with patch.dict(frappe.flags, {"in_test": False}):
+			path = os.path.realpath(store.db_path())
+		files = os.path.realpath(get_files_path(is_private=1))
+		self.assertNotEqual(os.path.commonpath([files, path]), files)
+
+	def test_the_move_keeps_the_old_store_over_a_new_empty_one(self):
+		from frappe.patches.v17_0 import move_flow_lancedb_out_of_files as move
+
+		with tempfile.TemporaryDirectory() as site:
+			old = os.path.join(site, "private", "files", "lancedb")
+			new = os.path.join(site, "private", "lancedb")
+			os.makedirs(old)
+			os.makedirs(new)
+			open(os.path.join(old, "chunks"), "w").close()
+			with patch("frappe.get_site_path", side_effect=lambda *parts: os.path.join(site, *parts)):
+				move.execute()
+			self.assertEqual(os.listdir(new), ["chunks"])
+			self.assertFalse(os.path.exists(old))
+
+	def test_the_old_store_is_dropped_and_every_source_queued_again(self):
+		from frappe.patches.v17_0 import drop_flow_lancedb as drop
+
+		with tempfile.TemporaryDirectory() as site:
+			old = os.path.join(site, "private", "lancedb")
+			os.makedirs(os.path.join(old, "chunks.lance"))
+			with (
+				patch("frappe.get_site_path", side_effect=lambda *parts: os.path.join(site, *parts)),
+				patch("frappe.get_all", return_value=["SRC-a", "SRC-b"]),
+				patch.object(drop, "enqueue_ingestion") as enqueue,
+			):
+				drop.execute()
+			self.assertFalse(os.path.exists(old))
+		self.assertEqual(
+			[(call.args, call.kwargs) for call in enqueue.call_args_list],
+			[(("SRC-a",), {"rebuild": True}), (("SRC-b",), {"rebuild": True})],
+		)
+
+	def test_nothing_is_queued_when_there_is_no_old_store(self):
+		from frappe.patches.v17_0 import drop_flow_lancedb as drop
+
+		with (
+			tempfile.TemporaryDirectory() as site,
+			patch("frappe.get_site_path", side_effect=lambda *parts: os.path.join(site, *parts)),
+			patch("frappe.get_all", return_value=["SRC-a"]),
+			patch.object(drop, "enqueue_ingestion") as enqueue,
+		):
+			drop.execute()
+		enqueue.assert_not_called()
+
+	def test_a_queue_that_is_down_does_not_fail_the_patch(self):
+		from frappe.patches.v17_0 import drop_flow_lancedb as drop
+
+		with tempfile.TemporaryDirectory() as site:
+			old = os.path.join(site, "private", "lancedb")
+			os.makedirs(old)
+			with (
+				patch("frappe.get_site_path", side_effect=lambda *parts: os.path.join(site, *parts)),
+				patch("frappe.get_all", return_value=["SRC-a"]),
+				patch.object(drop, "enqueue_ingestion", side_effect=ConnectionError("queue down")),
+				patch("frappe.log_error") as log_error,
+			):
+				drop.execute()
+			self.assertFalse(os.path.exists(old))
+		log_error.assert_called_once()
+
 	def test_the_table_is_created_once_for_one_dimension(self):
 		self.assertEqual(store.search([1.0, 0.0, 0.0, 0.0]), [])
 		with self.assertRaisesRegex(frappe.ValidationError, "not initialized"):
@@ -78,8 +159,15 @@ class TestKnowledgeStore(IntegrationTestCase):
 		self.assertTrue(store.table_exists())
 		self.assertEqual(store.table_dimension(), DIM)
 		self.assertEqual(store.search([1.0, 0.0, 0.0, 0.0]), [])
+
+		# an empty table takes a new width, one with rows does not
+		store.ensure_table_for_dimension(DIM + 1)
+		self.assertEqual(store.table_dimension(), DIM + 1)
+		store.ensure_table_for_dimension(DIM)
+		store.add(_rows())
 		with self.assertRaisesRegex(frappe.ValidationError, "Rebuild"):
 			store.ensure_table_for_dimension(DIM + 1)
+		self.assertEqual(_store_ids(), {1, 2, 3})
 
 	def test_search_ranks_scopes_and_matches_keywords(self):
 		self._seed()
@@ -109,6 +197,17 @@ class TestKnowledgeStore(IntegrationTestCase):
 		)
 		hits = store.search([0.0, 0.0, 1.0, 0.0], text="vpn", limit=3)
 		self.assertEqual(hits[0]["id"], 4)
+		# re-adding an id replaces its row
+		store.add([{**_rows()[1], "content": "scanner offline"}])
+		self.assertEqual(sorted(_store_ids()), [1, 2, 3, 4])
+		with store._connect() as db:
+			self.assertEqual(store._keyword_search(db, "chunks", "1", [], "printer", 5), [])
+			self.assertEqual(store._keyword_search(db, "chunks", "1", [], "scanner", 5), [2])
+		# punctuation and common words are ignored
+		hits = store.search([0.0, 0.0, 1.0, 0.0], text='Is the "VPN" (still) in conflict?* -or NOT', limit=1)
+		self.assertEqual(hits[0]["id"], 4)
+		hits = store.search([1.0, 0.0, 0.0, 0.0], text="is it on or not?", limit=1)
+		self.assertEqual(hits[0]["id"], 1)
 
 	def test_delete_by_source_or_ids(self):
 		with self.assertRaises(ValueError):
@@ -117,6 +216,8 @@ class TestKnowledgeStore(IntegrationTestCase):
 			({"source": "SRC-a"}, [3]),
 			({"ids": [1, 3]}, [2]),
 			({"ids": []}, [1, 2, 3]),
+			({"ids": list(range(2, 50_000))}, [1]),
+			({"source": "SRC-a", "ids": [1, 3]}, [2, 3]),
 		):
 			with self.subTest(criteria=criteria):
 				store.drop_table()
@@ -126,11 +227,15 @@ class TestKnowledgeStore(IntegrationTestCase):
 				self.assertEqual(sorted(h["id"] for h in hits), remaining)
 
 
-def _embedding_response(vectors, shuffle=False):
-	data = [{"embedding": v, "index": i} for i, v in enumerate(vectors)]
-	if shuffle:
-		data = list(reversed(data))
-	return SimpleNamespace(data=data)
+# the flow server's embedding client
+EMBED = "flow_harness.model.embeddings.embed"
+INVALID_KEY = {
+	"kind": "auth",
+	"retryable": False,
+	"status_code": 401,
+	"provider": "openai",
+	"detail": "invalid api key",
+}
 
 
 def _make_model(title="Embed Model", model_id="openai/text-embedding-3-small"):
@@ -157,43 +262,83 @@ class TestEmbedder(IntegrationTestCase):
 
 	def test_texts_are_embedded_in_order_with_the_models_config(self):
 		self.model.db_set("extra_params", '{"provider": {"zdr": true}}')
-		response = _embedding_response([[1.0, 2.0], [3.0, 4.0]], shuffle=True)
-		with patch("litellm.embedding", return_value=response) as mocked:
+		with patch(EMBED, return_value=[[1.0, 2.0], [3.0, 4.0]]) as mocked:
 			vectors = embed_texts(["a", "b"])
 		self.assertEqual(vectors, [[1.0, 2.0], [3.0, 4.0]])
 		kwargs = mocked.call_args.kwargs
-		self.assertEqual(kwargs["model"], "openai/text-embedding-3-small")
+		self.assertEqual(kwargs["name"], "openai/text-embedding-3-small")
 		self.assertEqual(kwargs["api_key"], "sk-test")
-		self.assertEqual(kwargs["input"], ["a", "b"])
-		self.assertEqual(kwargs["provider"], {"zdr": True})
+		self.assertEqual(kwargs["texts"], ["a", "b"])
+		self.assertEqual(kwargs["params"], {"provider": {"zdr": True}})
 
-		def fake_embedding(input, **kwargs):
-			return _embedding_response([[0.0]] * len(input))
+		def fake_embedding(texts, **kwargs):
+			return [[0.0]] * len(texts)
 
-		with patch("litellm.embedding", side_effect=fake_embedding) as mocked:
+		with patch(EMBED, side_effect=fake_embedding) as mocked:
 			self.assertEqual(len(embed_texts([f"t{i}" for i in range(100)])), 100)
-		self.assertEqual([len(call.kwargs["input"]) for call in mocked.call_args_list], [96, 4])
+		self.assertEqual([len(call.kwargs["texts"]) for call in mocked.call_args_list], [96, 4])
 
-		with patch("litellm.embedding") as mocked:
+		with patch(EMBED) as mocked:
 			self.assertEqual(embed_texts([]), [])
 		mocked.assert_not_called()
 
-		with patch("litellm.embedding", return_value=_embedding_response([[0.0] * 1536])):
+		with patch(EMBED, return_value=[[0.0] * 1536]):
 			self.assertEqual(probe_dimension(self.model.name), 1536)
+
+	def test_a_model_on_a_server_of_ones_own_embeds_with_the_servers_key_and_address(self):
+		frappe.db.delete("Flow Provider", {"name": ("in", ["custom_openai", "openai"])})
+		server = ("sk-server", "http://models.example.com/v1")
+		frappe.get_doc(
+			{
+				"doctype": "Flow Provider",
+				"provider": "custom_openai",
+				"enabled": 1,
+				"api_key": server[0],
+				"base_url": server[1],
+			}
+		).insert()
+		frappe.get_doc(
+			{"doctype": "Flow Provider", "provider": "openai", "enabled": 1, "api_key": "sk-openai"}
+		).insert()
+		model = frappe.get_doc(
+			{
+				"doctype": "Flow Model",
+				"title": "Server Embed",
+				"provider": "custom_openai",
+				"model_id": "emb-small",
+				"enabled": 1,
+				"embedding": 1,
+			}
+		).insert()
+
+		with patch(EMBED, return_value=[[1.0, 2.0]]) as mocked:
+			self.assertEqual(probe_dimension(model.name), 2)
+		kwargs = mocked.call_args.kwargs
+		self.assertEqual(
+			(kwargs["name"], kwargs["api_key"], kwargs["api_base"]), ("custom_openai/emb-small", *server)
+		)
 
 	def test_embedding_failures_surface_as_validation_errors(self):
 		with (
 			self.subTest("count mismatch"),
-			patch("litellm.embedding", return_value=_embedding_response([[1.0]])),
+			patch(EMBED, return_value=[[1.0]]),
 			self.assertRaisesRegex(frappe.ValidationError, "2 inputs"),
 		):
 			embed_texts(["a", "b"])
 		with (
 			self.subTest("provider error"),
-			patch("litellm.embedding", side_effect=RuntimeError("invalid api key")),
+			patch(EMBED, side_effect=ProviderError(**INVALID_KEY)),
 			self.assertRaisesRegex(frappe.ValidationError, "invalid api key"),
 		):
 			embed_texts(["a"])
+
+		self.model.db_set("model_id", "bedrock/cohere.embed-v4")
+		with (
+			self.subTest("a provider Flow dropped"),
+			self.assertRaisesRegex(frappe.ValidationError, "doesn't know the provider 'bedrock'"),
+		):
+			embed_texts(["a"])
+		self.model.db_set("model_id", "openai/text-embedding-3-small")
 
 		self.model.enabled = 0
 		self.model.save()
@@ -257,38 +402,61 @@ class TestKnowledgeSettings(IntegrationTestCase):
 
 		self.assertEqual(self._save_settings(embedding_model="").embedding_dimension, 0)
 
-	def test_the_model_cannot_change_while_chunks_exist(self):
+	def test_a_new_model_embeds_every_source_again(self):
 		with patch("frappe.flow.knowledge.embedder.probe_dimension", return_value=1536):
 			self._save_settings(embedding_model=self.model.name)
-		self._make_chunk()
-		for model in (self.alt_model.name, ""):
-			with (
-				self.subTest(embedding_model=model),
-				self.assertRaisesRegex(frappe.ValidationError, "Delete all knowledge sources"),
-			):
-				self._save_settings(embedding_model=model)
+		chunk = self._make_chunk()
+		with self.assertRaisesRegex(frappe.ValidationError, "Delete all knowledge sources"):
+			self._save_settings(embedding_model="")
 
 		# a rename keeps the model and its dimension
-		with patch("frappe.flow.knowledge.embedder.probe_dimension") as probe:
+		with (
+			patch("frappe.flow.knowledge.embedder.probe_dimension") as probe,
+			patch("frappe.flow.knowledge.ingest.enqueue_ingestion") as enqueue,
+		):
 			# Frappe trims the name
 			frappe.rename_doc("Flow Model", self.model.name, " Embed Model Renamed ", rebuild_search=False)
 		probe.assert_not_called()
+		enqueue.assert_not_called()
 		settings = frappe.get_doc("Flow Knowledge Settings")
 		self.assertEqual(
 			(settings.embedding_model, settings.embedding_dimension), ("Embed Model Renamed", 1536)
 		)
 
-		# merging it into another model is still a change
-		with self.assertRaisesRegex(frappe.ValidationError, "Delete all knowledge sources"):
+		# merging it into another model is a change
+		with (
+			patch("frappe.flow.knowledge.embedder.probe_dimension", return_value=3072),
+			patch("frappe.flow.knowledge.ingest.enqueue_ingestion") as enqueue,
+		):
 			frappe.rename_doc("Flow Model", "Embed Model Renamed", self.alt_model.name, merge=True)
-
-		# a rebuild's flag lifts the guard
+		enqueue.assert_called_once_with(chunk.source, rebuild=True)
+		self.assertEqual(frappe.db.get_value("Flow Knowledge Source", chunk.source, "status"), "Pending")
+		self.assertIn(store.drop_table, frappe.db.after_commit._functions)
+		self.assertIn(attachment_store.drop_table, frappe.db.after_commit._functions)
 		settings = frappe.get_doc("Flow Knowledge Settings")
-		settings.embedding_model = self.alt_model.name
-		settings.flags.allow_embedding_model_change = True
-		with patch("frappe.flow.knowledge.embedder.probe_dimension", return_value=3072):
-			settings.save()
-		self.assertEqual(settings.embedding_dimension, 3072)
+		self.assertEqual(
+			(settings.embedding_model, settings.embedding_dimension), (self.alt_model.name, 3072)
+		)
+
+	def test_a_new_model_rebuilds_the_memory_index_in_the_background(self):
+		frappe.get_doc(
+			{
+				"doctype": "Flow Agent Memory",
+				"name": "settings-test-memory",
+				"agent": "Any Agent",
+				"scope": "Agent",
+				"content": "hello",
+				"status": "Active",
+			}
+		).db_insert()
+		with (
+			patch("frappe.flow.knowledge.embedder.probe_dimension", return_value=1536),
+			patch("frappe.enqueue") as enqueue,
+		):
+			self._save_settings(embedding_model=self.model.name)
+		enqueue.assert_called_once_with(
+			"frappe.flow.memory.store.ensure_table", queue="long", enqueue_after_commit=True
+		)
 
 	def test_chunk_size_and_overlap_are_validated(self):
 		for values, error in (
@@ -467,6 +635,37 @@ class TestExtract(IntegrationTestCase):
 		pdf = scan((600, 200), (30, 80), "Scanned Document", format="PDF", resolution=100)
 		self.assertIn("Scanned", _extract_pdf(pdf))
 
+	def test_a_pdf_cannot_ask_for_a_huge_render_or_ocr_every_page(self):
+		import io
+
+		import pdfplumber
+		from PIL import Image
+		from pypdf import PdfWriter
+
+		writer = PdfWriter()
+		writer.add_blank_page(width=14400, height=7200)  # 200 inches wide: 40000 px at 200 DPI
+		buffer = io.BytesIO()
+		writer.write(buffer)
+		with pdfplumber.open(buffer) as pdf:
+			size = Image.open(io.BytesIO(_render_page_png(pdf.pages[0]))).size
+		self.assertEqual(size, (4000, 2000))
+
+		scans = [Image.new("RGB", (100, 100), "white") for _ in range(3)]
+		buffer = io.BytesIO()
+		scans[0].save(buffer, format="PDF", save_all=True, append_images=scans[1:])
+		with (
+			patch("frappe.flow.knowledge.extract._render_page_png", return_value=b"page"),
+			patch("frappe.flow.knowledge.extract._ocr_image", return_value="text") as ocr,
+		):
+			self.assertTrue(
+				_extract_pdf(buffer.getvalue(), max_ocr_pages=2).endswith(
+					"after page 2 were not read: their text is missing.]"
+				)
+			)
+			self.assertEqual(ocr.call_count, 2)
+			self.assertEqual(_extract_pdf(buffer.getvalue(), max_ocr_pages=3), "text\n\ntext\n\ntext")
+			self.assertEqual(ocr.call_count, 5)
+
 	def test_only_public_http_urls_are_fetched(self):
 		for url, error in (
 			("ftp://example.com/x", "http"),
@@ -478,6 +677,23 @@ class TestExtract(IntegrationTestCase):
 				_validate_public_url(url)
 		with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]):
 			_validate_public_url("https://example.com/page")
+
+	def test_url_fetch_rechecks_resolved_address(self):
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		url = "https://example.com/page"
+		addresses = iter(("93.184.216.34", "127.0.0.1"))
+
+		def getaddrinfo(host, *args, **kwargs):
+			return [(2, 1, 6, "", (next(addresses), 0))]
+
+		with (
+			patch("socket.getaddrinfo", side_effect=getaddrinfo),
+			responses.RequestsMock(assert_all_requests_are_fired=False) as mocked,
+		):
+			mocked.add(responses.GET, url, body="<p>Opening hours</p>")
+			self.assertRaises(frappe.ValidationError, extract, frappe._dict(source_type="URL", url=url))
+			self.assertFalse(mocked.calls)
 
 
 class TestIngest(IntegrationTestCase):
@@ -505,11 +721,11 @@ class TestIngest(IntegrationTestCase):
 			).insert()
 
 	def _ingest(self, source_name, embedding=None):
-		def fake(input, **kwargs):
-			return _embedding_response([[0.1, 0.2, 0.3, 0.4]] * len(input))
+		def fake(texts, **kwargs):
+			return [[0.1, 0.2, 0.3, 0.4]] * len(texts)
 
 		with (
-			patch("litellm.embedding", side_effect=embedding or fake),
+			patch(EMBED, side_effect=embedding or fake),
 			patch.object(frappe.db, "commit"),
 			patch.object(frappe.db, "rollback"),
 		):
@@ -523,8 +739,8 @@ class TestIngest(IntegrationTestCase):
 			order_by="chunk_index asc",
 		)
 
-	def _lance_count(self):
-		return store._open_table().count_rows() if store.table_exists() else 0
+	def _store_count(self):
+		return len(_store_ids())
 
 	def test_a_knowledge_base_is_renamed_with_its_chunks_once_no_source_processes(self):
 		store.ensure_table_for_dimension(DIM)
@@ -550,26 +766,24 @@ class TestIngest(IntegrationTestCase):
 		self.assertEqual(source.chunk_count, len(chunks))
 		self.assertEqual([c["chunk_index"] for c in chunks], list(range(len(chunks))))
 		self.assertTrue(all(c["knowledge_base"] == self.kb.name for c in chunks))
-		table = store._open_table()
-		self.assertEqual(table.count_rows(), len(chunks))
-		self.assertEqual(set(table.to_arrow().column("id").to_pylist()), {int(c["name"]) for c in chunks})
+		self.assertEqual(_store_ids(), {int(c["name"]) for c in chunks})
 
 		# a resync replaces the chunks instead of adding to them
 		self._ingest(source.name)
 		again = self._chunks(source.name)
 		self.assertEqual(len(again), len(chunks))
-		self.assertEqual(self._lance_count(), len(again))
+		self.assertEqual(self._store_count(), len(again))
 		self.assertEqual(len({c["name"] for c in again}), len(again))
 
 		# a resync that cannot embed keeps the chunks it had, still searchable
 		with self.assertRaises(frappe.ValidationError):
-			self._ingest(source.name, embedding=RuntimeError("provider down"))
+			self._ingest(source.name, embedding=ProviderError(**{**INVALID_KEY, "kind": "transport"}))
 		self.assertEqual(self._chunks(source.name), again)
-		self.assertEqual(self._lance_count(), len(again))
+		self.assertEqual(self._store_count(), len(again))
 
 		source.delete()
 		self.assertEqual(frappe.db.count("Flow Knowledge Chunk", {"source": source.name}), 0)
-		self.assertEqual(self._lance_count(), 0)
+		self.assertEqual(self._store_count(), 0)
 
 	def test_an_empty_source_completes_and_a_failing_one_is_marked_failed(self):
 		empty = self._make_source(content="   ")
@@ -662,13 +876,82 @@ class TestDoctypeSync(IntegrationTestCase):
 			).insert()
 
 	def _sync(self, source_name, rebuild=False):
-		def fake(input, **kwargs):
-			return _embedding_response([[0.1, 0.2, 0.3, 0.4]] * len(input))
+		def fake(texts, **kwargs):
+			return [[0.1, 0.2, 0.3, 0.4]] * len(texts)
 
-		embed = patch("litellm.embedding", side_effect=fake)
+		embed = patch(EMBED, side_effect=fake)
 		with embed as mock, patch.object(frappe.db, "commit"), patch.object(frappe.db, "rollback"):
 			ingest_source(source_name, rebuild=rebuild)
 		return mock
+
+	def test_a_sync_stops_when_the_model_changes_under_it(self):
+		self._todo("SYNCTEST alpha")
+		source = self._source()
+		other = _make_model(title="Embed Model Other", model_id="openai/text-embedding-3-large")
+
+		def fake(texts, **kwargs):
+			# saved while this page was being embedded
+			frappe.db.set_single_value("Flow Knowledge Settings", "embedding_model", other.name)
+			return [[0.1, 0.2, 0.3, 0.4]] * len(texts)
+
+		with (
+			patch(EMBED, side_effect=fake),
+			patch.object(frappe.db, "commit"),
+			patch.object(frappe.db, "rollback"),
+		):
+			ingest_source(source.name)
+		self.assertEqual(frappe.db.count("Flow Knowledge Chunk", {"source": source.name}), 0)
+		self.assertFalse(store.table_exists())
+		self.assertNotEqual(frappe.db.get_value("Flow Knowledge Source", source.name, "status"), "Failed")
+
+	def test_a_source_syncs_under_its_own_lock(self):
+		from frappe.utils.file_lock import LockTimeoutError
+		from frappe.utils.synchronization import filelock
+
+		source = self._source()
+
+		def sync(doc, settings):
+			# a second job can't take the lock
+			with (
+				self.assertRaises(LockTimeoutError),
+				filelock(f"flow_knowledge_source_{doc.name}", timeout=0),
+			):
+				pass
+
+		with (
+			patch("frappe.flow.knowledge.ingest._sync_doctype", side_effect=sync) as synced,
+			patch("frappe.log_error"),
+		):
+			self._sync(source.name)
+		synced.assert_called_once()
+		with filelock(f"flow_knowledge_source_{source.name}", timeout=0):
+			pass  # released
+
+	def test_a_failed_rebuild_leaves_both_stores_alike(self):
+		todos = {self._todo("SYNCTEST one").name, self._todo("SYNCTEST two").name}
+		source = self._source()
+		self._sync(source.name)
+		calls, rollback = [], frappe.db.rollback
+
+		def flaky(texts, **kwargs):
+			calls.append(texts)
+			if len(calls) == 2:
+				raise Exception("rate limited")
+			return [[0.1, 0.2, 0.3, 0.4]] * len(texts)
+
+		with (
+			patch("frappe.flow.knowledge.ingest.BATCH", 1),
+			patch(EMBED, side_effect=flaky),
+			# a failure rolls back to the last commit
+			patch.object(frappe.db, "commit", side_effect=lambda: frappe.db.savepoint("ingest")),
+			patch.object(frappe.db, "rollback", side_effect=lambda: rollback(save_point="ingest")),
+			self.assertRaises(Exception),
+		):
+			ingest_source(source.name, rebuild=True)
+		self._assert_store_mirrors_chunks(source.name)
+		self._sync(source.name)
+		self.assertEqual(self._references(source.name), todos)
+		self._assert_store_mirrors_chunks(source.name)
 
 	def _chunks(self, source_name, reference_name=None):
 		filters = {"source": source_name}
@@ -684,13 +967,8 @@ class TestDoctypeSync(IntegrationTestCase):
 	def _references(self, source_name):
 		return {c["reference_name"] for c in self._chunks(source_name)}
 
-	def _lance_ids(self):
-		if not store.table_exists():
-			return set()
-		return set(store._open_table().to_arrow().column("id").to_pylist())
-
-	def _assert_lance_mirrors_chunks(self, source_name):
-		self.assertEqual(self._lance_ids(), {int(c["name"]) for c in self._chunks(source_name)})
+	def _assert_store_mirrors_chunks(self, source_name):
+		self.assertEqual(_store_ids(), {int(c["name"]) for c in self._chunks(source_name)})
 
 	def _content(self, source_name, reference_name):
 		return frappe.get_all(
@@ -712,14 +990,14 @@ class TestDoctypeSync(IntegrationTestCase):
 		chunks = self._chunks(src.name)
 		self.assertEqual({c["reference_name"] for c in chunks}, {printer.name, wifi.name})
 		self.assertTrue(all(c["content_hash"] for c in chunks))
-		self._assert_lance_mirrors_chunks(src.name)
+		self._assert_store_mirrors_chunks(src.name)
 
 		# a new row is added, the indexed ones are kept
 		scanner = self._todo("SYNCTEST second ticket about scanners")
 		self._sync(src.name)
 		self.assertEqual(self._references(src.name), {printer.name, wifi.name, scanner.name})
 		self.assertTrue({c["name"] for c in chunks}.issubset({c["name"] for c in self._chunks(src.name)}))
-		self._assert_lance_mirrors_chunks(src.name)
+		self._assert_store_mirrors_chunks(src.name)
 
 		# a content edit replaces the row's chunks
 		before = self._chunks(src.name, wifi.name)
@@ -734,7 +1012,7 @@ class TestDoctypeSync(IntegrationTestCase):
 		after = self._chunks(src.name, wifi.name)
 		self.assertNotEqual(after[0]["content_hash"], before[0]["content_hash"])
 		self.assertTrue({c["name"] for c in before}.isdisjoint({c["name"] for c in after}))
-		self._assert_lance_mirrors_chunks(src.name)
+		self._assert_store_mirrors_chunks(src.name)
 
 		# any other edit is skipped without embedding
 		before = {c["name"]: c["content_hash"] for c in self._chunks(src.name, printer.name)}
@@ -755,13 +1033,13 @@ class TestDoctypeSync(IntegrationTestCase):
 		frappe.db.set_value("ToDo", closed.name, "status", "Cancelled", update_modified=True)
 		self.assertEqual(self._sync(src.name).call_count, 0)
 		self.assertEqual(self._chunks(src.name, closed.name), [])
-		self._assert_lance_mirrors_chunks(src.name)
+		self._assert_store_mirrors_chunks(src.name)
 
 		# a delete leaves a tombstone the sweep reads
 		frappe.delete_doc("ToDo", deleted.name)
 		self._sync(src.name)
 		self.assertEqual(self._references(src.name), {keep.name, raw.name})
-		self._assert_lance_mirrors_chunks(src.name)
+		self._assert_store_mirrors_chunks(src.name)
 
 		# a raw delete leaves none: the sweep misses it, a reconcile purges it
 		frappe.db.delete("ToDo", {"name": raw.name})
@@ -769,7 +1047,7 @@ class TestDoctypeSync(IntegrationTestCase):
 		self.assertEqual(self._references(src.name), {keep.name, raw.name})
 		reconcile_source(src.name)
 		self.assertEqual(self._references(src.name), {keep.name})
-		self._assert_lance_mirrors_chunks(src.name)
+		self._assert_store_mirrors_chunks(src.name)
 		src.reload()
 		self.assertEqual(src.chunk_count, len(self._chunks(src.name)))
 
@@ -791,6 +1069,77 @@ class TestDoctypeSync(IntegrationTestCase):
 
 		self._sync(source.name, rebuild=True)
 		self.assertIn("Status: Closed", " ".join(self._content(source.name, todo.name)))
+
+	def test_a_row_edited_mid_sweep_does_not_make_the_next_page_skip_one(self):
+		from frappe.flow.knowledge.ingest import _upsert_page
+
+		todos = [self._todo(f"SYNCTEST row {i}") for i in range(4)]
+		source = self._source()
+		self._sync(source.name)
+		for i, todo in enumerate(todos):  # all changed since that sweep, in this order
+			todo.db_set("modified", add_to_date(None, minutes=i + 1), update_modified=False)
+
+		def edit_the_first_row(*args, **kwargs):
+			_upsert_page(*args, **kwargs)
+			todos[0].db_set("modified", add_to_date(None, minutes=10), update_modified=False)
+
+		with (
+			patch("frappe.flow.knowledge.ingest.BATCH", 2),
+			patch("frappe.flow.knowledge.ingest._upsert_page", side_effect=edit_the_first_row),
+		):
+			self._sync(source.name)
+		self.assertEqual(self._references(source.name), {todo.name for todo in todos})
+
+	def test_a_retried_first_sync_drops_rows_that_left_the_filter(self):
+		first, second = sorted((self._todo("SYNCTEST one"), self._todo("SYNCTEST two")), key=lambda t: t.name)
+		source = self._source()
+		calls, rollback = [], frappe.db.rollback
+
+		def flaky(texts, **kwargs):
+			calls.append(texts)
+			if len(calls) == 2:
+				raise Exception("rate limited")
+			return [[0.1, 0.2, 0.3, 0.4]] * len(texts)
+
+		with (
+			patch("frappe.flow.knowledge.ingest.BATCH", 1),
+			patch(EMBED, side_effect=flaky),
+			# a failure rolls back to the last commit
+			patch.object(frappe.db, "commit", side_effect=lambda: frappe.db.savepoint("ingest")),
+			patch.object(frappe.db, "rollback", side_effect=lambda: rollback(save_point="ingest")),
+			self.assertRaises(Exception),
+		):
+			ingest_source(source.name)
+		self.assertEqual(self._references(source.name), {first.name})
+
+		first.db_set("description", "no longer a sync row")
+		self._sync(source.name)
+		self.assertEqual(self._references(source.name), {second.name})
+		self._assert_store_mirrors_chunks(source.name)
+
+	def test_moving_a_source_moves_its_chunks(self):
+		self._todo("SYNCTEST alpha")
+		source = self._source()
+		self._sync(source.name)
+		other = frappe.get_doc({"doctype": "Flow Knowledge Base", "title": "Other Sync KB"}).insert()
+
+		source.knowledge_base = other.name
+		with patch("frappe.flow.knowledge.ingest.enqueue_ingestion") as enqueue:
+			source.save()
+		# moved at once, with nothing to re-chunk that could fail
+		enqueue.assert_not_called()
+
+		query = [0.1, 0.2, 0.3, 0.4]
+		self.assertEqual(store.search(query, kbs=[self.kb.name]), [])
+		self.assertTrue(store.search(query, kbs=[other.name]))
+		chunks = frappe.get_all("Flow Knowledge Chunk", {"source": source.name}, pluck="knowledge_base")
+		self.assertEqual(set(chunks), {other.name})
+
+		with self.subTest("not while processing"):
+			source.db_set("status", "Processing", update_modified=False)
+			source.knowledge_base = self.kb.name
+			with self.assertRaisesRegex(frappe.ValidationError, "still processing"):
+				source.save()
 
 	def test_sync_due_sources_enqueues_only_auto_sync_doctypes(self):
 		auto = self._source()
@@ -816,6 +1165,29 @@ class TestDoctypeSync(IntegrationTestCase):
 		self.assertNotIn(manual.name, enqueued)
 		self.assertNotIn(text.name, enqueued)
 
+	def test_a_restored_site_rebuilds_every_source(self):
+		self._todo("SYNCTEST alpha")
+		source = self._source()
+		self._sync(source.name)
+		store.drop_table()  # a restore brings back the chunk rows, not the store
+
+		with patch("frappe.flow.knowledge.ingest.enqueue_ingestion") as mock:
+			sync_due_sources()
+		mock.assert_called_once_with(source.name, rebuild=True)
+
+	def test_a_source_missing_from_the_store_is_rebuilt(self):
+		self._todo("SYNCTEST alpha")
+		indexed, missing = self._source(), self._source()
+		self._sync(indexed.name)
+		self._sync(missing.name)
+		store.delete(source=missing.name)
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		with patch("frappe.flow.knowledge.ingest.enqueue_ingestion") as mock:
+			sync_due_sources()
+		mock.assert_called_once_with(missing.name, rebuild=True, deduplicate=True)
+
 
 class TestRetriever(IntegrationTestCase):
 	def setUp(self):
@@ -833,12 +1205,12 @@ class TestRetriever(IntegrationTestCase):
 		store.drop_table()
 		frappe.db.rollback()
 
-	def _fake_embed(self, input, **kwargs):
-		return _embedding_response([[0.1, 0.2, 0.3, 0.4]] * len(input))
+	def _fake_embed(self, texts, **kwargs):
+		return [[0.1, 0.2, 0.3, 0.4]] * len(texts)
 
 	def _ingest(self, source_name):
 		with (
-			patch("litellm.embedding", side_effect=self._fake_embed),
+			patch(EMBED, side_effect=self._fake_embed),
 			patch.object(frappe.db, "commit"),
 			patch.object(frappe.db, "rollback"),
 		):
@@ -859,7 +1231,7 @@ class TestRetriever(IntegrationTestCase):
 		return source
 
 	def _retrieve(self, query, **kwargs):
-		with patch("litellm.embedding", side_effect=self._fake_embed):
+		with patch(EMBED, side_effect=self._fake_embed):
 			return retrieve(query, **kwargs)
 
 	def test_retrieval_searches_only_the_given_enabled_knowledge_bases(self):
@@ -905,12 +1277,12 @@ class TestKnowledgeBuilder(IntegrationTestCase):
 		store.drop_table()
 		frappe.db.rollback()
 
-	def _fake_embed(self, input, **kwargs):
-		return _embedding_response([[0.1, 0.2, 0.3, 0.4]] * len(input))
+	def _fake_embed(self, texts, **kwargs):
+		return [[0.1, 0.2, 0.3, 0.4]] * len(texts)
 
 	def _add(self, add, *args):
 		with (
-			patch("litellm.embedding", side_effect=self._fake_embed),
+			patch(EMBED, side_effect=self._fake_embed),
 			patch.object(frappe.db, "commit"),
 			patch.object(frappe.db, "rollback"),
 		):
@@ -919,7 +1291,7 @@ class TestKnowledgeBuilder(IntegrationTestCase):
 	def _assert_searchable(self, kb, source_name):
 		source = frappe.get_doc("Flow Knowledge Source", source_name)
 		self.assertEqual(source.source_type, "Text")
-		with patch("litellm.embedding", side_effect=self._fake_embed):
+		with patch(EMBED, side_effect=self._fake_embed):
 			results = retrieve("laptop", kbs=[kb.name])
 		self.assertTrue(results)
 		self.assertTrue(all(r["source"] == source.title for r in results))
@@ -1025,7 +1397,29 @@ class TestAttachmentStore(IntegrationTestCase):
 
 		self._seed()
 		attachment_store.ensure_table(DIM + 1)  # different width -> dropped and recreated
-		self.assertEqual(attachment_store._open_table().count_rows(), 0)
+		self.assertEqual(attachment_store.search([1.0, 0.0, 0.0, 0.0, 0.0], session="SES-a"), [])
+
+	def test_a_row_id_reused_by_another_session_is_not_returned(self):
+		attachment_store.ensure_table(DIM)
+		attachment_store.add("SES-a", "ATT-1", ["printer of a"], [[1.0, 0.0, 0.0, 0.0]])
+		keyword_search = store._keyword_search
+
+		def reuse_the_row_id(*args):
+			found = keyword_search(*args)
+			attachment_store.delete(session="SES-a")
+			attachment_store.add("SES-b", "ATT-2", ["printer of b"], [[1.0, 0.0, 0.0, 0.0]])
+			return found
+
+		with patch.object(store, "_keyword_search", side_effect=reuse_the_row_id):
+			hits = attachment_store.search([1.0, 0.0, 0.0, 0.0], session="SES-a", text="printer")
+		self.assertEqual(hits, [])
+
+	def test_a_zero_vector_is_left_out_of_vector_search(self):
+		attachment_store.ensure_table(DIM)
+		attachment_store.add("SES-a", "ATT-1", ["zero", "one"], [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])
+		hits = attachment_store.search([1.0, 0.0, 0.0, 0.0], session="SES-a")
+		self.assertEqual([hit["content"] for hit in hits], ["one"])
+		self.assertEqual(attachment_store.search([0.0, 0.0, 0.0, 0.0], session="SES-a"), [])
 
 	def test_search_is_scoped_to_one_session(self):
 		self._seed()
@@ -1082,18 +1476,18 @@ class TestRetrieveAttachments(IntegrationTestCase):
 		attachment_store.drop_table()
 		frappe.db.rollback()
 
-	def _fake_embed(self, input, **kwargs):
-		return _embedding_response([[1.0, 0.0, 0.0, 0.0]] * len(input))
+	def _fake_embed(self, texts, **kwargs):
+		return [[1.0, 0.0, 0.0, 0.0]] * len(texts)
 
 	def test_retrieval_is_scoped_to_the_session(self):
-		with patch("litellm.embedding", side_effect=self._fake_embed):
+		with patch(EMBED, side_effect=self._fake_embed):
 			results = retrieve_attachments("refund", session="SES-x")
 			self.assertEqual(retrieve_attachments("refund", session="SES-other"), [])
 		self.assertTrue(results)
 		self.assertIn("refund", results[0]["content"])
 
 		self.assertEqual(retrieve_attachments("refund", session=""), [])
-		with patch("litellm.embedding") as mocked:
+		with patch(EMBED) as mocked:
 			self.assertEqual(retrieve_attachments("   ", session="SES-x"), [])
 		mocked.assert_not_called()  # no embedding call for an empty query
 
@@ -1102,7 +1496,7 @@ class TestRetrieveAttachments(IntegrationTestCase):
 			with self.subTest(search_type):
 				_set_settings(search_type=search_type)
 				with (
-					patch("litellm.embedding", side_effect=self._fake_embed),
+					patch(EMBED, side_effect=self._fake_embed),
 					patch.object(attachment_store, "search", return_value=[]) as mocked,
 				):
 					retrieve_attachments("refund", session="SES-x")

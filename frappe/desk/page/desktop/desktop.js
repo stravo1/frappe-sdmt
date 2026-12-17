@@ -110,6 +110,12 @@ class DesktopPage {
 				// which renders no subtitle.
 				desk_route: app.desk_route,
 				module_icons: app.module_icons,
+				folder: app.module_icons?.length
+					? [
+							{ title: app.app_title, logo: app.app_logo_url, route: app.route },
+							...app.module_icons,
+					  ]
+					: null,
 			};
 			this.add_icon($grid, icon_data, app.route);
 		});
@@ -118,21 +124,20 @@ class DesktopPage {
 		const $icon = $(frappe.render_template("desktop_icon", { icon: icon_data }));
 		// The tile is a <div> so the "Open in Desk" subtitle can be its own link; the logo and
 		// the title are the two anchors that lead to the app itself.
-		const $app_links = $icon.find(".icon-link, .icon-title");
+		const $app_links = $icon.find("a.icon-link, a.icon-title");
 		if (route.startsWith("http")) {
 			$app_links.attr("target", "_blank");
 		}
 		$app_links.attr("href", route);
-		const $module_icons = $icon.find(".module-icon");
-		$module_icons
+		$icon
+			.find(".module-folder-app")
 			.filter((_, link) => link.getAttribute("href").startsWith("http"))
 			.attr("target", "_blank");
-
-		// The caption names the module icon under the pointer while the stack is fanned out.
-		const $title = $icon.find(".icon-title");
-		$module_icons
-			.on("mouseenter focus", (e) => $title.text(e.currentTarget.dataset.title))
-			.on("mouseleave blur", () => $title.text(__(icon_data.label)));
+		if (icon_data.folder) {
+			frappe
+				.require("module_folder.bundle.js")
+				.then(() => new frappe.ui.ModuleFolder($icon[0]));
+		}
 		$grid.append($icon);
 	}
 	setup() {
@@ -188,7 +193,7 @@ class DesktopPage {
 		return link;
 	}
 
-	async open_cloud_settings(settings) {
+	async open_cloud_settings(settings, options = {}) {
 		let runtime;
 		try {
 			runtime = await this.load_cloud_settings(settings.bundle);
@@ -201,7 +206,7 @@ class DesktopPage {
 			});
 			return;
 		}
-		runtime.mount(settings);
+		runtime.mount(settings, options);
 	}
 
 	// Load pilot's UI once. The ES runtime loads each panel on first use. A pilot that
@@ -227,7 +232,7 @@ class DesktopPage {
 		if (typeof module.mountCloudSettings !== "function") {
 			throw new Error(`${bundle.module} exports no mountCloudSettings`);
 		}
-		return { mount: (settings) => module.mountCloudSettings(settings, {}) };
+		return { mount: (settings, options) => module.mountCloudSettings(settings, options) };
 	}
 
 	// The classic script is an IIFE, so no CORS is involved. It carries its own styles
@@ -246,7 +251,7 @@ class DesktopPage {
 			if (typeof frappe.cloudSettings?.show !== "function") {
 				throw new Error(`${src} did not register Cloud settings`);
 			}
-			return { mount: (settings) => frappe.cloudSettings.show(settings) };
+			return { mount: (settings, options) => frappe.cloudSettings.show(settings, options) };
 		});
 	}
 
@@ -277,9 +282,9 @@ class DesktopPage {
 		let is_dark = document.documentElement.getAttribute("data-theme") === "dark";
 		let menu_items = [
 			{
-				icon: "pencil",
-				label: "Edit Profile",
-				url: `/desk/user/${frappe.session.user}`,
+				icon: "settings",
+				label: "My Settings",
+				onclick: () => frappe.ui.open_user_settings(),
 				order: 10,
 			},
 			{
@@ -312,6 +317,20 @@ class DesktopPage {
 			(a, b) => (a.order ?? DEFAULT_MENU_ITEM_ORDER) - (b.order ?? DEFAULT_MENU_ITEM_ORDER)
 		);
 		// Logout is appended after sorting so it stays last whatever `order` apps pass in.
+		menu_items.push(
+			{
+				icon: "users",
+				label: "Switch Account",
+				condition: () => frappe.multi_account.is_enabled(),
+				onclick: () => frappe.multi_account.show_dialog(),
+			},
+			{
+				icon: "user-plus",
+				label: "Add Account",
+				condition: () => frappe.multi_account.is_enabled(),
+				onclick: () => frappe.multi_account.add(),
+			}
+		);
 		menu_items.push({
 			icon: "log-out",
 			label: "Logout",

@@ -18,16 +18,24 @@ import frappe.utils.user
 from frappe import _
 from frappe.apps import get_default_app, get_default_path
 from frappe.core.doctype.activity_log.activity_log import add_authentication_log
+from frappe.session_cookie import cookie_name, cookie_path, must_be_secure
 from frappe.sessions import Session, clear_sessions, delete_session, get_expiry_in_seconds
 from frappe.translate import get_language
 from frappe.twofactor import (
 	authenticate_for_2factor,
 	confirm_otp_token,
+	end_login_link_2fa,
 	get_cached_user_pass,
+	get_login_link_tmp_id,
 	should_run_2fa,
 )
 from frappe.utils import cint, date_diff, datetime, today
-from frappe.utils.password import check_password, get_decrypted_password, validate_password_size
+from frappe.utils.password import (
+	MAX_PASSWORD_SIZE,
+	check_password,
+	get_decrypted_password,
+	validate_password_size,
+)
 from frappe.website.utils import get_home_page, get_role_home_page, get_role_home_page_via_hooks
 
 SAFE_HTTP_METHODS = frozenset(("GET", "HEAD", "OPTIONS", "QUERY"))
@@ -35,6 +43,7 @@ UNSAFE_HTTP_METHODS = frozenset(("POST", "PUT", "DELETE", "PATCH"))
 assert SAFE_HTTP_METHODS.isdisjoint(UNSAFE_HTTP_METHODS), "a HTTP method cannot be both safe and unsafe"
 
 API_AUTH_FAILURE_LOG_INTERVAL = 5 * 60  # seconds
+AGENT_NAME_LENGTH = 140
 
 
 class HTTPRequest:
@@ -88,7 +97,13 @@ class HTTPRequest:
 		frappe.local.cookie_manager = CookieManager()
 
 	def set_session(self):
+		if frappe.request.path == "/api/method/login":
+			self.validate_login_request()
 		frappe.local.login_manager = LoginManager()
+
+	def validate_login_request(self):
+		if frappe.request.method != "POST" or (is_from_other_origin() and not self.is_allowed_referrer()):
+			frappe.throw(_("Not permitted"), frappe.PermissionError)
 
 	def validate_csrf_token(self):
 		if (
@@ -96,9 +111,14 @@ class HTTPRequest:
 			or frappe.request.method not in UNSAFE_HTTP_METHODS
 			or frappe.conf.ignore_csrf
 			or not frappe.session
-			or not (saved_token := frappe.session.data.csrf_token)
+			or frappe.session.user == "Guest"
+			or not is_from_other_origin()
 			or (
-				(frappe.get_request_header("X-Frappe-CSRF-Token") or frappe.form_dict.pop("csrf_token", None))
+				(saved_token := frappe.session.data.csrf_token)
+				and (
+					frappe.get_request_header("X-Frappe-CSRF-Token")
+					or frappe.form_dict.pop("csrf_token", None)
+				)
 				== saved_token
 			)
 			or self.is_allowed_referrer()
@@ -130,6 +150,29 @@ class HTTPRequest:
 		return origin in allowed_referrers if origin else False
 
 
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def is_from_other_origin() -> bool:
+	"""Whether the browser marks this request as sent by a page on another origin. Browsers set
+	`Sec-Fetch-Site` (secure origins) or `Origin`, and a page cannot change them; scripts send neither.
+	When `Host` has no port (a proxy may drop it), only the hostname of `Origin` is compared.
+	The raw `Host` header is used: Werkzeug's `request.host` is empty for a name such as `site_2`.
+	It may carry a default port (`:80`, `:443`) that `Origin` leaves out."""
+	if fetch_site := frappe.get_request_header("Sec-Fetch-Site"):
+		return fetch_site not in ("same-origin", "none")
+	if not (origin := frappe.get_request_header("Origin")):
+		return False
+	try:
+		origin, host = urlparse(origin), urlparse("//" + frappe.get_request_header("Host", ""))
+		if not host.port:
+			return origin.hostname != host.hostname
+		origin_port = origin.port or DEFAULT_PORTS.get(origin.scheme)
+		return (origin.hostname, origin_port) != (host.hostname, host.port)
+	except ValueError:
+		return True
+
+
 class LoginManager:
 	__slots__ = ("full_name", "info", "resume", "user", "user_lang", "user_type")
 
@@ -141,6 +184,7 @@ class LoginManager:
 
 		if frappe.local.request.path == "/api/method/login":
 			if self.login() is False:
+				frappe.set_user("Guest")  # nosemgrep: frappe-setuser
 				return
 			self.resume = False
 		else:
@@ -158,6 +202,9 @@ class LoginManager:
 	def login(self):
 		self.run_trigger("before_login")
 
+		if login_link_tmp_id := get_login_link_tmp_id():
+			return self.login_with_link(login_link_tmp_id)
+
 		if frappe.get_system_settings("disable_user_pass_login"):
 			frappe.throw(_("Login with username and password is not allowed."), frappe.AuthenticationError)
 
@@ -170,6 +217,24 @@ class LoginManager:
 			if not confirm_otp_token(self):
 				return False
 
+		return self.finish_login()
+
+	def login_with_link(self, tmp_id: str) -> bool | None:
+		"""Finish a login that a login link started: the link stands in for the password."""
+		user = frappe.cache.get_value(f"{tmp_id}_usr", use_local_cache=False)
+		if not frappe.db.get_value("User", user, "enabled"):
+			self.fail("User disabled or missing", user=user)
+		self.user = user
+		frappe.clear_cache(user=self.user)
+
+		if should_run_2fa(self.user) and not confirm_otp_token(self, tmp_id=tmp_id):
+			frappe.local.response.pop("tmp_id", None)
+			return False
+
+		end_login_link_2fa(tmp_id)
+		return self.finish_login()
+
+	def finish_login(self):
 		if self.force_user_to_reset_password():
 			doc = frappe.get_doc("User", self.user)
 			doc._reset_password(send_email=True, password_expired=True)
@@ -395,9 +460,9 @@ class LoginManager:
 	def logout(self, arg="", user=None):
 		if not user:
 			user = frappe.session.user
-		self.run_trigger("on_logout")
 
 		if user == frappe.session.user:
+			self.run_trigger("on_logout")
 			delete_session(frappe.session.sid, user=user, reason="User Manually Logged Out")
 			self.clear_cookies()
 			if frappe.request:
@@ -431,17 +496,19 @@ class CookieManager:
 		samesite="Lax",
 		max_age=None,
 		deduplicate=False,
+		path="/",
 	):
 		# the last call for a cookie wins: a session that ends and a login in the same request
 		self.to_delete = [name for name in self.to_delete if name != key]
 		request = getattr(frappe.local, "request", None)
 		if not secure and request is not None:
 			secure = request.scheme == "https"
+		secure = secure or must_be_secure(cookie_name(key))
 		if (
 			deduplicate
 			and not (expires or max_age)
 			and request is not None
-			and unquote(request.cookies.get(key, "")) == value
+			and unquote(request.cookies.get(cookie_name(key), "")) == value
 		):
 			self.cookies.pop(key, None)
 			return
@@ -453,6 +520,7 @@ class CookieManager:
 			"httponly": httponly,
 			"samesite": samesite,
 			"max_age": max_age,
+			"path": path,
 		}
 
 	def delete_cookie(self, to_delete):
@@ -465,10 +533,12 @@ class CookieManager:
 
 	def flush_cookies(self, response: Response):
 		for key, opts in self.cookies.items():
+			name = cookie_name(key)
 			response.set_cookie(
-				key,
+				name,
 				quote((opts.get("value") or "").encode("utf-8")),
 				expires=opts.get("expires"),
+				path=cookie_path(name, opts.get("path")),
 				secure=opts.get("secure"),
 				httponly=opts.get("httponly"),
 				samesite=opts.get("samesite"),
@@ -478,10 +548,11 @@ class CookieManager:
 		# expires yesterday!
 		expires = datetime.datetime.now() + datetime.timedelta(days=-1)
 		for key in set(self.to_delete):
-			response.set_cookie(key, "", expires=expires)
+			name = cookie_name(key)
+			response.set_cookie(name, "", expires=expires, path=cookie_path(name), secure=must_be_secure(name))
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"], allow_website_user=True)
 def get_logged_user():
 	return frappe.session.user
 
@@ -497,11 +568,19 @@ def clear_cookies():
 def validate_ip_address(user):
 	"""
 	Method to check if the user has IP restrictions enabled, and if so is the IP address they are
-	connecting from allowlisted.
+	connecting from inside one of the allowlisted networks.
 
 	Certain methods called from our socketio backend need direct access, and so the IP is not
 	checked for those
 	"""
+	if not is_ip_allowed(user):
+		frappe.throw(
+			_("Access not allowed from this IP Address") + f": {frappe.local.request_ip}",
+			frappe.AuthenticationError,
+		)
+
+
+def is_ip_allowed(user) -> bool:
 	request = getattr(frappe.local, "request", None)
 	if request is not None and request.path.startswith("/api/method/frappe.realtime."):
 		return True
@@ -509,17 +588,14 @@ def validate_ip_address(user):
 	try:
 		user_info = frappe.get_cached_doc("User", user)
 	except frappe.DoesNotExistError:
-		return
+		return True
 
-	ip_list = user_info.get_restricted_ip_list()
-
-	if not ip_list:
-		return
+	if not user_info.get_restricted_ip_list():
+		return True
 
 	check_request_ip()
-	for ip in ip_list:
-		if frappe.local.request_ip.startswith(ip):
-			return
+	if user_info.is_ip_in_restricted_networks(frappe.local.request_ip):
+		return True
 
 	# check if bypass restrict ip is enabled for all users
 	bypass_restrict_ip_check = frappe.get_system_settings("bypass_restrict_ip_check_if_2fa_enabled")
@@ -529,13 +605,7 @@ def validate_ip_address(user):
 		# check if bypass restrict ip is enabled for login user
 		bypass_restrict_ip_check = user_info.bypass_restrict_ip_check_if_2fa_enabled
 
-	if bypass_restrict_ip_check:
-		return
-
-	frappe.throw(
-		_("Access not allowed from this IP Address") + f": {frappe.local.request_ip}",
-		frappe.AuthenticationError,
-	)
+	return bool(bypass_restrict_ip_check)
 
 
 def get_login_attempt_tracker(key: str, raise_locked_exception: bool = True, unknown_user: bool = False):
@@ -658,14 +728,15 @@ def validate_auth():
 	# and bearer tokens bypass the user's IP restrictions entirely.
 	if frappe.session.user != user_before_auth and frappe.session.user not in ("", "Guest"):
 		validate_ip_address(frappe.session.user)
+		set_agent_from_header()
 
 
 def _is_oauth_client_auth(authorization_header) -> bool:
 	"""True if the request carries OAuth client credentials, which OAuthLib authenticates itself.
 
 	Matched on the resolved method name so that every route form is covered: `/api/method/<m>`,
-	`/api/v1/method/<m>`, `/api/v2/method/<m>`, each with an optional trailing slash, and the
-	deprecated `?cmd=<m>`. A false positive only leaves the session as Guest, never grants access.
+	`/api/v1/method/<m>`, `/api/v2/method/<m>`, each with an optional trailing slash.
+	A false positive only leaves the session as Guest, never grants access.
 	"""
 	from frappe.integrations.oauth2 import ENDPOINTS
 
@@ -677,9 +748,7 @@ def _is_oauth_client_auth(authorization_header) -> bool:
 		ENDPOINTS["revocation_endpoint"].rpartition("/")[2],
 		ENDPOINTS["introspection_endpoint"].rpartition("/")[2],
 	}
-	return bool(
-		client_auth_methods & {frappe.request.path.removesuffix("/").rpartition("/")[2], frappe.form_dict.cmd}
-	)
+	return frappe.request.path.removesuffix("/").rpartition("/")[2] in client_auth_methods
 
 
 def validate_oauth(authorization_header):
@@ -715,7 +784,7 @@ def validate_oauth(authorization_header):
 		token_hash = get_oauth_token_hash(token)
 		token_filters = {"access_token": token_hash}
 		token_details = frappe.db.get_value(
-			"OAuth Bearer Token", token_filters, ("scopes", "user"), as_dict=True
+			"OAuth Bearer Token", token_filters, ("scopes", "user", "client"), as_dict=True
 		)
 		if not token_details:
 			return
@@ -726,8 +795,9 @@ def validate_oauth(authorization_header):
 		if valid:
 			user = token_details.user
 			if not frappe.get_cached_value("User", user, "enabled"):
-				frappe.throw(_("User {0} is disabled").format(user), frappe.AuthenticationError)
+				frappe.throw(_("User is disabled"), frappe.AuthenticationError)
 			frappe.set_user(user)
+			frappe.session.data.oauth_client = token_details.client
 			frappe.local.form_dict = form_dict
 	except AttributeError:
 		pass
@@ -807,6 +877,40 @@ def reject_api_key_auth(reason: str, user: str | None = None) -> NoReturn:
 		)
 
 	raise frappe.AuthenticationError
+
+
+def set_agent(
+	name: str, via: str, reference_doctype: str | None = None, reference_name: str | None = None
+) -> None:
+	"""Record the LLM agent that acts for the current user, for attribution in Version.
+
+	Call it after `frappe.set_user`, which clears it. It does nothing in a cookie session,
+	because that session is saved and the agent would stay in it for later requests.
+	"""
+	session_obj = getattr(frappe.local, "session_obj", None)
+	if session_obj and session_obj.sid != "Guest":
+		return
+
+	agent = frappe._dict(name=name[:AGENT_NAME_LENGTH], via=via)
+	if reference_doctype and reference_name:
+		agent.update(reference_doctype=reference_doctype, reference_name=reference_name)
+	frappe.session.data.agent = agent
+
+
+def set_agent_from_header() -> None:
+	"""Read the agent that a token or OAuth client names in the `X-Frappe-Agent` header."""
+	header = (frappe.get_request_header("X-Frappe-Agent") or "").strip()
+	if not header:
+		return
+	client_name = get_oauth_client_name()
+	name = f"{client_name} ({header})" if client_name and client_name != header else header
+	set_agent(name, "API")
+
+
+def get_oauth_client_name() -> str | None:
+	"""The registered name of the OAuth client that made the current request."""
+	if client := frappe.session.data.get("oauth_client"):
+		return frappe.get_cached_value("OAuth Client", client, "app_name")
 
 
 def validate_auth_via_hooks():

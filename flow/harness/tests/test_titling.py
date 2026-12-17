@@ -23,6 +23,18 @@ async def test_generate_title_returns_a_clean_first_line_or_none():
 		("hi", AssistantMessage(content="\n  `Refactor   store`  "), "Refactor store"),
 		("hi", AssistantMessage(content="<think>hmm</think>Add retry logic"), "Add retry logic"),
 		("hi", AssistantMessage(content="x" * 200), "x" * 50),
+		# an overlong title is cut at a word boundary, never mid-word
+		(
+			"hi",
+			AssistantMessage(content="Fix the login redirect loop, when the session cookie expires"),
+			"Fix the login redirect loop, when the session",
+		),
+		(
+			"hi",
+			AssistantMessage(content="Refactor the session store and the event bus, including tests"),
+			"Refactor the session store and the event bus",
+		),
+		("hi", AssistantMessage(content="- " + "x" * 60), None),
 		("hi", AssistantMessage(content=" \n\t"), None),
 		("   ", AssistantMessage(content="Never asked"), None),  # empty input never reaches the model
 		("hello", AssistantMessage(stop_reason="error"), None),
@@ -47,7 +59,7 @@ def _titling_session(tmp_path, monkeypatch, replies):
 	calls = []
 
 	async def fake_auth(*_args, **_kwargs):
-		return SimpleNamespace(api_key=None, base_url=None, headers={}, refresh=None)
+		return SimpleNamespace(api_key=None, base_url=None, headers={}, refresh=None, api=None)
 
 	def fake_get_model(name, **_kwargs):
 		calls.append(name)
@@ -158,7 +170,7 @@ async def test_the_small_model_writes_the_title_and_its_spend_is_kept(tmp_path, 
 
 	async def fake_auth(name, *_args, **kwargs):
 		asked.append((name, kwargs["api_key"]))
-		return SimpleNamespace(api_key=kwargs["api_key"], base_url=None, headers={}, refresh=None)
+		return SimpleNamespace(api_key=kwargs["api_key"], base_url=None, headers={}, refresh=None, api=None)
 
 	monkeypatch.setattr("flow_harness.session.session.resolve_model_auth", fake_auth)
 	monkeypatch.setattr(

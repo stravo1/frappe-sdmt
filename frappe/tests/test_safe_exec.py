@@ -5,6 +5,7 @@ import frappe
 import frappe.integrations.utils
 import frappe.utils.safe_exec as safe_exec_utils
 from frappe.tests import IntegrationTestCase
+from frappe.tests.utils import drop_test_doctypes
 from frappe.utils.jinja import get_jenv, get_jinja_hooks, render_template
 from frappe.utils.safe_exec import (
 	SAFE_EXEC_CONFIG_KEY,
@@ -85,6 +86,54 @@ class TestSafeExec(IntegrationTestCase):
 		safe_exec("""out = frappe.utils.cint("1")""", None, _locals)
 		self.assertEqual(_locals["out"], 1)
 
+	def test_user_utils(self):
+		_locals = dict(out=None)
+		safe_exec("out = frappe.utils.get_email_address('Administrator')", None, _locals)
+		self.assertEqual(_locals["out"], frappe.db.get_value("User", "Administrator", "email"))
+
+		template = "{{ frappe.utils.get_user_display_id('Guest') }}"
+		self.assertEqual(render_template(template, {}, restrict_globals=True), "Guest")
+
+	def test_safe_eval_reads_documents(self):
+		note = frappe.new_doc("Note", title="Title")
+		note.append("seen_by", {"user": "Administrator"})
+		context = {"doc": note}
+
+		for expression, expected in {
+			"doc.title": "Title",
+			"doc.get('title')": "Title",
+			"doc.seen_by[0].user": "Administrator",
+			"doc.is_new()": True,
+		}.items():
+			with self.subTest(expression):
+				self.assertEqual(frappe.safe_eval(expression, eval_locals=context), expected)
+
+		self.assertRaises(
+			frappe.DocumentAccessNotAllowedError, frappe.safe_eval, "doc.as_dict()", eval_locals=context
+		)
+
+	def test_safe_eval_reads_optional_fields(self):
+		note = frappe.new_doc("Note", title="Title")
+		note._assign = '["Administrator"]'
+		context = {"doc": note}
+
+		self.assertTrue(frappe.safe_eval("'Administrator' in doc.get('_assign')", eval_locals=context))
+		self.assertRaises(
+			AttributeError, frappe.safe_eval, "doc.get('_table_fieldnames')", eval_locals=context
+		)
+
+	def test_safe_eval_expression_globals(self):
+		from frappe.utils.safe_exec import expression_safe_globals
+
+		self.assertEqual(frappe.safe_eval("frappe.utils.flt('1.5')", expression_safe_globals()), 1.5)
+		self.assertRaises(
+			AttributeError, frappe.safe_eval, "frappe.get_doc('User', 'Guest')", expression_safe_globals()
+		)
+
+		utils = get_safe_globals().frappe.utils
+		self.assertIsNone(frappe.safe_eval("utils.get('map_trackers')", None, {"utils": utils}))
+		self.assertIsNotNone(utils.get("map_trackers"))
+
 	def test_safe_eval(self):
 		TEST_CASES = {
 			"1+1": 2,
@@ -145,6 +194,18 @@ class TestSafeExec(IntegrationTestCase):
 		):
 			self.assertFalse(safe_exec_utils.check_safe_sql_query(query, throw=False), query)
 
+	def test_sql_explain_analyze_blocked(self):
+		for query in (
+			"explain analyze update tabToDo set description=null",
+			"EXPLAIN ANALYSE delete from tabToDo",
+			"explain (analyze) update tabToDo set description=null",
+			"explain (costs off, analyze true) update tabToDo set description=null",
+			"explain/**/analyze update tabToDo set description=null",
+		):
+			self.assertFalse(safe_exec_utils.check_safe_sql_query(query, throw=False), query)
+
+		self.assertTrue(safe_exec_utils.check_safe_sql_query("explain select name from tabToDo", throw=False))
+
 	def test_query_builder(self):
 		_locals = dict(out=None)
 		safe_exec(
@@ -166,6 +227,19 @@ class TestSafeExec(IntegrationTestCase):
 
 		# Allowed read query
 		frappe.render_template(""" {{ frappe.qb.from_("User").select("*").run() }} """)
+
+	def test_auth_table_not_readable(self):
+		with self.set_user("Guest"):
+			for template in (
+				"""{{ frappe.db.sql("select password from __Auth") }}""",
+				"""{{ frappe.qb.from_("__Auth").select("password").run() }}""",
+				"""{{ frappe.db.exists("__Auth", {"name": "Administrator"}) }}""",
+			):
+				self.assertRaises(frappe.PermissionError, render_template, template)
+
+			self.assertEqual(render_template("""{{ frappe.db.exists("User", "Guest") }}"""), "Guest")
+
+		self.assertRaises(frappe.PermissionError, safe_exec, """frappe.db.sql("select * from `__Auth`")""")
 
 	def test_call(self):
 		# call non whitelisted method
@@ -363,9 +437,7 @@ class TestSafeDoc(IntegrationTestCase):
 
 	@classmethod
 	def tearDownClass(cls):
-		frappe.delete_doc("DocType", "Test SafeDoc Parent", ignore_missing=True, force=True)
-		frappe.delete_doc("DocType", "Test SafeDoc Row", ignore_missing=True, force=True)
-		frappe.db.commit()
+		drop_test_doctypes("Test SafeDoc Parent", "Test SafeDoc Row")
 		super().tearDownClass()
 
 	def _make_parent(self, absolute_value=0):
@@ -504,6 +576,8 @@ class TestJinjaGlobals(IntegrationTestCase):
 		first = get_jenv()
 		# reinit to create a new local ctx, this "simulates" two request running in two diff
 		# thread.
+		frappe.db.rollback()
+		frappe.db.close()
 		frappe.init(frappe.local.site, force=True)
 		frappe.connect()
 		second = get_jenv()
@@ -515,7 +589,7 @@ class TestJinjaGlobals(IntegrationTestCase):
 
 	def test_globals_override(self):
 		"""Test that when restrict_globals is parsed, the correct globals are injected."""
-		from frappe.utils.safe_exec import FrappeClient, safe_get_all
+		from frappe.utils.safe_exec import SafeFrappeClient, safe_get_all
 
 		jenv_restricted = get_jenv(restrict_globals=True)
 		self.assertIs(jenv_restricted.globals["frappe"]["get_all"], safe_get_all)
@@ -524,7 +598,7 @@ class TestJinjaGlobals(IntegrationTestCase):
 
 		jenv_unrestricted = get_jenv(restrict_globals=False)
 		self.assertIs(jenv_unrestricted.globals["frappe"]["get_all"], frappe.get_all)
-		self.assertIs(jenv_unrestricted.globals["FrappeClient"], FrappeClient)  # test exclusivity
+		self.assertIs(jenv_unrestricted.globals["FrappeClient"], SafeFrappeClient)  # test exclusivity
 
 		self.assertIsNot(jenv_restricted, jenv_unrestricted)  # globals cache check
 		self.assertIsNot(jenv_restricted.globals, jenv_unrestricted.globals)

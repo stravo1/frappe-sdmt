@@ -35,6 +35,9 @@ IMPORTABLE_DOCTYPES = [
 	("printing", "print_style"),
 	("desk", "workspace"),
 	("desk", "workspace_sidebar"),
+	# A module's types import before its sidebars. Another module's sidebars may come first, which
+	# is fine: an import skips link checks, and a row's type is only read once the site is up.
+	("desk", "sidebar_item_type"),
 	("desk", "sidebar"),
 	("desk", "onboarding_step"),
 	("desk", "module_onboarding"),
@@ -91,6 +94,9 @@ def sync_for(app_name, force=0, reset_permissions=False, doctypes_only=False):
 			"role",
 			"has_role",
 			"doctype",
+			# System Settings' child table: every insert's `now()` loads System Settings with its
+			# child tables, and the module walk may reach System Settings first.
+			"mcp_access_role",
 		]:
 			files.append(os.path.join(FRAPPE_PATH, "core", "doctype", core_module, f"{core_module}.json"))
 
@@ -103,7 +109,7 @@ def sync_for(app_name, force=0, reset_permissions=False, doctypes_only=False):
 				os.path.join(FRAPPE_PATH, "custom", "doctype", custom_module, f"{custom_module}.json")
 			)
 
-		for website_module in ["web_form", "web_template", "web_form_field", "portal_menu_item"]:
+		for website_module in ["web_form", "web_template", "web_form_field"]:
 			files.append(
 				os.path.join(FRAPPE_PATH, "website", "doctype", website_module, f"{website_module}.json")
 			)
@@ -125,6 +131,8 @@ def sync_for(app_name, force=0, reset_permissions=False, doctypes_only=False):
 			"workspace",
 			"workspace_sidebar",
 			"workspace_sidebar_item",
+			"sidebar_item_type",
+			"sidebar_allowed_item_type",
 			"sidebar_item",
 			"sidebar",
 		]:
@@ -197,7 +205,12 @@ def sync_site_rows_of_shared_meta(app_name):
 				"DocPerm", filters={"parent": ("in", [d.name for d in doctypes])}, pluck="role", distinct=True
 			)
 		)
+		# a DocType whose schema file is gone is an orphan, and its module may be gone with it: the migrate's
+		# remove_orphan_doctypes deletes it later
+		known_doctypes = create_entity_file_map(["DocType"])["DocType"]
 		for doctype in doctypes:
+			if doctype.name not in known_doctypes:
+				continue
 			if on_doctype_update := getattr(
 				load_doctype_module(doctype.name, doctype.module), "on_doctype_update", None
 			):
@@ -265,6 +278,10 @@ def remove_orphan_doctypes():
 	# exists is expensive and can fail for unrelated reasons.
 	known_doctypes = create_entity_file_map(["DocType"])["DocType"]
 	orphan_doctypes = [doctype for doctype in doctype_names if doctype not in known_doctypes]
+	if frappe.flags.in_cell_migration:
+		# Every site of the cell reads the shared ones, and sites that delete the same rows at once
+		# deadlock: CellMigration deletes them once, after every site migrated.
+		orphan_doctypes = [doctype for doctype in orphan_doctypes if not get_doctype_shared_meta_app(doctype)]
 
 	if not orphan_doctypes:
 		return

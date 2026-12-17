@@ -6,7 +6,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from jinja2.sandbox import SandboxedEnvironment
+
 import frappe
+from frappe.flow.lib.model import agent_model
 
 if TYPE_CHECKING:
 	from frappe.model.document import Document
@@ -24,12 +27,13 @@ def dispatch(doc: Document, method: str | None = None) -> None:
 	if frappe.flags.in_install or frappe.flags.in_migrate or frappe.flags.in_install_db:
 		return
 
-	triggers = _doctype_triggers(doc.doctype, method)
+	triggers = [t for t in _doctype_triggers(doc.doctype, method) if agent_model(t.agent)]
 	# a deleted document can't be loaded once the job runs, so it travels with the job
 	deleted_doc = doc.as_dict() if triggers and method == "on_trash" else None
 
 	for trigger in triggers:
-		if trigger.condition and not _passes_condition(trigger, doc):
+		# the condition runs in the job, so it can't slow this save
+		if not frappe.has_permission(doc.doctype, "read", doc, user=trigger.run_as or trigger.owner):
 			continue
 		frappe.enqueue(
 			"frappe.flow.triggers.fire",
@@ -49,9 +53,12 @@ def dispatch_scheduled() -> None:
 	triggers = frappe.get_all(
 		"Flow Trigger",
 		filters={"event": "Scheduled", "enabled": 1},
-		fields=["name", "cron_expression", "last_fired_at", "creation"],
+		fields=["name", "agent", "cron_expression", "last_fired_at", "creation"],
 	)
 	for t in triggers:
+		# an app's agent may come before the site's first model
+		if not agent_model(t.agent):
+			continue
 		# Anchor on last fire; fall back to creation so the first run isn't deferred forever.
 		anchor = frappe.utils.get_datetime(t.last_fired_at or t.creation)
 		try:
@@ -89,17 +96,26 @@ def fire(
 				doc = frappe.get_doc(target_doctype, target_name)
 			except frappe.DoesNotExistError:
 				return None
-		if doc and t.condition and not _eval_condition(t.condition, doc):
+			if not frappe.has_permission(target_doctype, "read", doc):
+				return None
+		if doc:
+			doc.apply_fieldlevel_read_permissions()
+		fields = _Fields(doc.as_dict()) if doc else None
+		if fields and t.condition and not _eval_condition(t.condition, fields):
 			return None
 
-		# System Managers write the template, and Frappe renders it in a sandbox
-		# nosemgrep: frappe-ssti
-		prompt = frappe.render_template(t.prompt_template, {"doc": doc, "now": frappe.utils.now_datetime()})
+		# not frappe.render_template, which gives templates database access
+		prompt = (
+			SandboxedEnvironment(finalize=lambda value: "" if value is None else value)
+			.from_string(t.prompt_template)
+			.render(doc=fields, now=frappe.utils.now_datetime())
+		)
 		agent_doc = frappe.get_doc("Flow Agent", t.agent)
 		run = agent_doc.run(
 			prompt,
 			source="Trigger",
 			trigger=t.name,
+			personal_trigger=frappe.session.user == t.owner and "System Manager" not in frappe.get_roles(),
 			reference_doctype=target_doctype if doc else None,
 			reference_name=target_name if doc else None,
 		)
@@ -127,30 +143,29 @@ def _doctype_triggers(target_doctype: str, doc_event: str) -> list:
 
 
 def _enabled_doctype_triggers(target_doctype: str) -> list:
+	if not frappe.db.table_exists("Flow Trigger"):
+		return []
 	return frappe.get_all(
 		"Flow Trigger",
 		filters={"event": "DocType Event", "target_doctype": target_doctype, "enabled": 1},
-		fields=["name", "doc_event", "condition", "run_as", "owner"],
+		fields=["name", "agent", "doc_event", "condition", "run_as", "owner"],
 	)
 
 
-def _passes_condition(trigger, doc: Document) -> bool:
-	"""Evaluate the pre-enqueue condition as the trigger's run identity (matching fire),
-	so a permission-sensitive condition doesn't silently under-fire for the low-privilege
-	user whose action triggered it."""
-	original_user = frappe.session.user
-	frappe.set_user(trigger.run_as or trigger.owner)  # nosemgrep: frappe-setuser
-	try:
-		return _eval_condition(trigger.condition, doc)
-	finally:
-		frappe.set_user(original_user)  # nosemgrep: frappe-setuser
+class _Fields(dict):
+	"""Makes `doc.items` the field, not dict.items."""
+
+	def __getattribute__(self, name: str):
+		if dict.__contains__(self, name):
+			return dict.__getitem__(self, name)
+		return super().__getattribute__(name)
 
 
-def _eval_condition(condition: str, doc: Document) -> bool:
+def _eval_condition(condition: str, doc: _Fields) -> bool:
 	from frappe.flow.utils.conditions import evaluate_condition
-	from frappe.utils.safe_exec import get_safe_globals
+	from frappe.utils.safe_exec import expression_safe_globals
 
-	context = {"doc": doc, "utils": get_safe_globals().get("frappe").get("utils")}
+	context = {"doc": doc, "utils": expression_safe_globals().frappe.utils}
 	try:
 		return evaluate_condition(condition, context)
 	except Exception:

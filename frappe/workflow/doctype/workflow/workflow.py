@@ -58,6 +58,8 @@ class Workflow(Document):
 	# end: auto-generated types
 
 	def validate(self):
+		if self.is_active and not (self.states and self.transitions):
+			frappe.throw(_("Workflow must have atleast one state and transition"))
 		self.validate_fields_in_conditions()
 		self.validate_shared_state_field()
 		self.set_active()
@@ -382,7 +384,7 @@ def is_empty_range(first, second, fieldtype) -> bool:
 	return compare(low_value, ">" if both_inclusive else ">=", high_value, fieldtype)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_workflow_state_count(doctype: str, workflow_state_field: str, states: str | list[str]):
 	frappe.has_permission(doctype=doctype, ptype="read", throw=True)
 	frappe.has_permission(doctype="Workflow", ptype="write", throw=True)

@@ -69,8 +69,9 @@ class ModuleOnboarding(Document):
 		self.save(ignore_permissions=True)
 		capture_onboarding_completed(self)
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def reset_progress(self):
+		frappe.has_permission(self.doctype, "write", self.name, throw=True)
 		self.db_set("is_complete", 0)
 
 		for step in self.get_steps():

@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 	from frappe.flow.lib.tool import Tool
 
 DEFAULT_MAX_ITERATIONS = 100
+# a hundred years: past it the purge's cutoff date would leave Python's date range
+MAX_RETENTION_DAYS = 36500
 
 # Skills bound to this agent; global ones add MAX_GLOBAL_SKILLS more. The index rides in
 # every session's prompt, so both caps together bound it however the skills are written.
@@ -53,6 +55,7 @@ class FlowAgent(Document):
 		from frappe.flow.doctype.flow_agent_tool.flow_agent_tool import FlowAgentTool
 		from frappe.types import DF
 
+		additional_instructions: DF.LongText | None
 		app: DF.Data | None
 		description: DF.SmallText | None
 		enabled: DF.Check
@@ -60,8 +63,10 @@ class FlowAgent(Document):
 		is_system_generated: DF.Check
 		knowledge_bases: DF.TableMultiSelect[FlowAgentKnowledgeBase]
 		max_iterations: DF.Int
-		model: DF.Link
+		model: DF.Link | None
+		public: DF.Check
 		roles: DF.TableMultiSelect[HasRole]
+		session_retention_days: DF.Int
 		skills: DF.TableMultiSelect[FlowAgentSkill]
 		sub_agents: DF.TableMultiSelect[FlowAgentSubAgent]
 		title: DF.Data
@@ -79,8 +84,16 @@ class FlowAgent(Document):
 		):
 			warn_existing_sessions([self.name])
 
+	def on_change(self):
+		from frappe.flow.lib.model import clear_enabled_cache
+
+		clear_enabled_cache()
+
 	def on_trash(self):
 		from frappe.flow.assistant.assistant import ASSISTANT_AGENT_NAME
+		from frappe.flow.lib.model import clear_enabled_cache
+
+		clear_enabled_cache()
 
 		block_delete(self, always=self.name == ASSISTANT_AGENT_NAME)
 
@@ -88,8 +101,13 @@ class FlowAgent(Document):
 		block_insert(self)
 
 	def before_rename(self, old: str, new: str, _merge: bool = False) -> None:
+		from frappe.flow.lib.session import block_rename_in_chats
+
 		block_rename(self, old)
 		block_slash_in_name(self, new)
+		block_rename_in_chats(
+			old, frappe.get_all("Flow Agent Sub Agent", filters={"agent": old}, pluck="parent")
+		)
 
 	def after_rename(self, old: str, new: str, _merge: bool = False) -> None:
 		from frappe.flow.memory import store
@@ -102,6 +120,7 @@ class FlowAgent(Document):
 		block_slash_in_name(self)
 		self._validate_max_iterations()
 		self._validate_token_budget()
+		self._validate_session_retention_days()
 		self._validate_skills()
 		self._validate_sub_agents()
 		self.render_instructions()
@@ -112,6 +131,8 @@ class FlowAgent(Document):
 				"description",
 				"instructions",
 				"max_iterations",
+				"public",
+				"session_retention_days",
 				"tools",
 				# the site may add skills and knowledge to the assistant
 				*(() if self.name == ASSISTANT_AGENT_NAME else ("knowledge_bases", "skills")),
@@ -130,6 +151,13 @@ class FlowAgent(Document):
 	def _validate_token_budget(self):
 		if (self.token_budget or 0) < 0:
 			frappe.throw(_("Token Budget cannot be negative."), title=_("Invalid Token Budget"))
+
+	def _validate_session_retention_days(self):
+		if (self.session_retention_days or 0) > MAX_RETENTION_DAYS:
+			frappe.throw(
+				_("Session Retention Days can be at most {0}.").format(MAX_RETENTION_DAYS),
+				title=_("Invalid Session Retention Days"),
+			)
 
 	def _validate_skills(self):
 		if len(self.skills) > MAX_SKILLS and not self.is_system_generated:
@@ -187,7 +215,8 @@ class FlowAgent(Document):
 
 	def client_tools(self, session: str | None = None) -> list[Tool]:
 		"""This agent's enabled tools, bound to `session` where needed. Attachment search is left
-		out until an embedding model is set, since nothing is indexed without one."""
+		out until an embedding model is set, since nothing is indexed without one, and execute
+		and Script tools while server scripts are off."""
 		from frappe.flow.doctype.flow_knowledge_settings.flow_knowledge_settings import (
 			embeddings_configured,
 		)
@@ -195,6 +224,7 @@ class FlowAgent(Document):
 		from frappe.flow.tools.builtins import (
 			ATTACHMENT_READ_SLUG,
 			ATTACHMENT_SEARCH_SLUG,
+			EXECUTE_SLUG,
 			KNOWLEDGE_SEARCH_SLUG,
 			SERVER_TOOL_SLUGS,
 			SKILL_TOOL_SLUG,
@@ -205,11 +235,15 @@ class FlowAgent(Document):
 			bind_update_memory,
 			builtin_name,
 		)
+		from frappe.utils.safe_exec import is_safe_exec_enabled
 
 		daemon_builtins = {builtin_name(slug) for slug in SERVER_TOOL_SLUGS}
+		scripts_off = not is_safe_exec_enabled()
 		resolved: list[Tool] = []
 		for tool_doc in self._enabled_tool_docs():
 			if tool_doc.name in daemon_builtins or tool_doc.type == "Server":
+				continue
+			if scripts_off and (tool_doc.type == "Script" or tool_doc.name == builtin_name(EXECUTE_SLUG)):
 				continue
 			if tool_doc.name == builtin_name(KNOWLEDGE_SEARCH_SLUG):
 				resolved.append(bind_search_knowledge([kb.knowledge_base for kb in self.knowledge_bases]))
@@ -219,7 +253,8 @@ class FlowAgent(Document):
 			elif tool_doc.name == builtin_name(ATTACHMENT_READ_SLUG):
 				resolved.append(bind_read_attachment(session))
 			elif tool_doc.name == builtin_name(MEMORY_TOOL_SLUG):
-				resolved.append(bind_update_memory(self.name, session))
+				if frappe.session.user != "Guest":
+					resolved.append(bind_update_memory(self.name, session))
 			elif tool_doc.name == builtin_name(SKILL_TOOL_SLUG):
 				resolved.append(bind_load_skill(self.name))
 			else:
@@ -238,25 +273,38 @@ class FlowAgent(Document):
 	def subagent_configs(self, session: str | None, user_context: dict[str, Any]) -> list[dict[str, Any]]:
 		"""The enabled sub-agents as flow server `subagents` entries: each on its own model, prompt
 		and tools, calling back as itself. Their models come with this agent, like their tools."""
-		from frappe.flow.lib.model import model_config
+		from frappe.flow.lib.model import agent_model, is_model_supported, model_config
 
 		configs = []
 		for row in self.sub_agents:
 			child = frappe.get_doc("Flow Agent", row.agent)
 			if not child.enabled:
 				continue
-			if not frappe.db.get_value("Flow Model", child.model, "enabled"):
+			model = agent_model(child.name)
+			if not model:
 				frappe.throw(
-					_("Sub-agent {0} runs on Flow Model {1}, which is disabled.").format(
-						child.name, child.model
-					),
+					_(
+						"Sub-agent {0} has no model. A System Manager can choose a default model in Flow Settings."
+					).format(child.name),
+					title=_("No Model"),
+				)
+			if not frappe.db.get_value("Flow Model", model, "enabled"):
+				frappe.throw(
+					_("Sub-agent {0} runs on Flow Model {1}, which is disabled.").format(child.name, model),
 					title=_("Disabled Model"),
+				)
+			if not is_model_supported(model):
+				frappe.throw(
+					_(
+						"Sub-agent {0} runs on Flow Model {1}, whose provider Flow can't call any more."
+					).format(child.name, model),
+					title=_("Model Not Supported"),
 				)
 			configs.append(
 				{
 					"name": child.name,
 					"description": _one_line(child.description),
-					**model_config(child.model, check_permission=False),
+					**model_config(model, check_permission=False),
 					**child.session_tool_config(session),
 					"max_turns": child.max_iterations or DEFAULT_MAX_ITERATIONS,
 					"user_context": {**user_context, "agent": child.name},
@@ -267,16 +315,21 @@ class FlowAgent(Document):
 	def session_tool_config(self, session: str | None = None) -> dict[str, Any]:
 		"""Complete tool configuration for one daemon session."""
 		from frappe.flow.daemon import lifecycle
-		from frappe.flow.tools.builtins import SOURCE_TOOL_SLUGS
+		from frappe.flow.tools.builtins import BUILTIN_TOOLS, SOURCE_TOOL_SLUGS
 
 		server_tools = self.server_tools()
+		client_config = self.client_tool_config(session)
+		# the flow server runs its own tools, so it is told which of them ask first
+		asking = {tool.name for tool in BUILTIN_TOOLS if tool.requires_confirmation is True}
+		client_config["confirm_tools"] += [name for name in server_tools if name in asking]
 		return {
 			"system_prompt": self.render_instructions()
+			+ self.additional_instructions_text()
 			+ self.skill_index()
 			+ lifecycle.app_source_prompt([name for name in server_tools if name in SOURCE_TOOL_SLUGS]),
 			"tools": server_tools,
 			"extension_tools": self.extension_tools(),
-			**self.client_tool_config(session),
+			**client_config,
 		}
 
 	def render_instructions(self) -> str:
@@ -294,6 +347,12 @@ class FlowAgent(Document):
 				).format(str(e).rstrip("."), "{% raw %}…{% endraw %}"),
 				title=_("Invalid Instructions"),
 			)
+
+	def additional_instructions_text(self) -> str:
+		"""The site's additional instructions, as written, "" when there are none. No Jinja: they
+		are the site's plain words, kept out of the template the code's instructions use."""
+		text = (self.additional_instructions or "").strip()
+		return f"\n\n{text}" if text else ""
 
 	def extension_tools(self) -> list[str]:
 		"""Enabled flow server extension tools selected for this agent."""
@@ -346,10 +405,12 @@ class FlowAgent(Document):
 		]
 
 	def _skills(self, fields: tuple[str, ...], **filters: Any) -> list[dict[str, Any]]:
+		bound = ["name", "in", [row.skill for row in self.skills]]
+		or_filters = [bound] if frappe.session.user == "Guest" else [["is_global", "=", 1], bound]
 		return frappe.get_all(
 			"Flow Skill",
 			filters={"enabled": 1, **filters},
-			or_filters=[["is_global", "=", 1], ["name", "in", [row.skill for row in self.skills]]],
+			or_filters=or_filters,
 			fields=["name", *fields],
 			order_by="name",
 		)
@@ -383,15 +444,17 @@ class FlowAgent(Document):
 		reference_doctype: str | None = None,
 		reference_name: str | None = None,
 		on_complete: str | None = None,
+		personal_trigger: bool = False,
 	) -> FlowRun:
 		"""Start `input` and return its Running Flow Run, in a new or existing session.
-		Once the run ends, Flow calls the function at the dotted path `on_complete` with it."""
+		Once the run ends, Flow calls the function at the dotted path `on_complete` with it.
+		`personal_trigger` keeps a new Trigger session from System Managers."""
 		from frappe.flow.lib.session import load_session, new_session
 
 		if session:
 			convo = load_session(session, agent=self.name)
 		else:
-			convo = new_session(self, source=source)
+			convo = new_session(self, source=source, personal_trigger=personal_trigger)
 		return convo.chat(
 			input,
 			source=source,

@@ -1,16 +1,18 @@
 # Copyright (c) 2022, Frappe Technologies Pvt. Ltd. and Contributors
 # License: MIT. See LICENSE
 
+import datetime
 import re
 import string
 import weakref
 from collections.abc import KeysView, ValuesView
+from contextlib import contextmanager
 from functools import cached_property, wraps
 
 import frappe
 from frappe.query_builder.builder import MariaDB, Postgres, SQLite
 from frappe.query_builder.functions import Function
-from frappe.utils import CallbackManager
+from frappe.utils import CallbackManager, get_datetime
 
 Query = str | MariaDB | Postgres | SQLite
 QueryValues = tuple | list | dict | None
@@ -31,6 +33,16 @@ TEXT_SQL_TYPES = frozenset(("varchar", "text", "longtext", "smalltext"))
 QUERY_TYPE_PATTERN = re.compile(r"\s*([A-Za-z]*)")
 ORDER_BY_PREFIX_PATTERN = re.compile(r"^\s*order\s+by\s+", flags=re.IGNORECASE)
 ORDER_DIRECTION_PATTERN = re.compile(r"\s+(asc|desc)\s*$", flags=re.IGNORECASE)
+# Statements that can carry a password. Only these are redacted, so data in DML is never touched.
+CREDENTIAL_STATEMENT_PATTERN = re.compile(
+	r"\s*(?:(?:CREATE|ALTER)\s+(?:USER|ROLE)|SET\s+PASSWORD|GRANT)\b", flags=re.IGNORECASE
+)
+# The secret in IDENTIFIED BY '...', WITH PASSWORD '...' and PASSWORD('...').
+# The lookbehind keeps a quoted name such as 'password'@'%' from being taken for the keyword.
+CREDENTIAL_PATTERN = re.compile(
+	r"(?<![\w'\"`])((?:IDENTIFIED\s+BY(?:\s+PASSWORD)?|PASSWORD)\s*\(?\s*)'(?:[^'\\]|\\.|'')*'",
+	flags=re.IGNORECASE,
+)
 
 # Spans whose contents are data, not code. Only the backtick span is rewritten; the rest are
 # matched to be stepped over -- both so a backtick inside one survives, and so an apostrophe inside
@@ -78,6 +90,16 @@ def convert_to_value(o: FilterValue):
 	return o
 
 
+def convert_datetime(value: str) -> datetime.datetime | None:
+	"""Convert a DATETIME value read from MariaDB. Same result as `get_datetime`, but faster."""
+	if value.startswith(("0001-01-01", "0000-00-00")):
+		return None
+	try:
+		return datetime.datetime.fromisoformat(value)
+	except ValueError:
+		return get_datetime(value)
+
+
 def is_non_text_field(doctype: str, fieldname: str, df=None) -> bool:
 	"""Return whether a DocField is stored in a non-text database column."""
 	from frappe.model.meta import get_default_df
@@ -104,6 +126,13 @@ def get_query_type(query: str) -> str:
 
 def is_query_type(query: str, query_type: str | tuple[str, ...]) -> bool:
 	return get_query_type(query).startswith(query_type)
+
+
+def redact_credentials(query: str) -> str:
+	"""Mask passwords in a query before it is logged."""
+	if not CREDENTIAL_STATEMENT_PATTERN.match(query):
+		return query
+	return CREDENTIAL_PATTERN.sub(r"\1'********'", query)
 
 
 def is_pypika_function_object(field: str) -> bool:
@@ -294,3 +323,44 @@ def drop_index_if_exists(table: str, index: str):
 		return
 
 	click.echo(f"✓ dropped {index} index from {table}")
+
+
+ISOLATION_LEVELS = ("READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE")
+
+
+@contextmanager
+def read_committed():
+	"""Run the session's next transactions at READ COMMITTED, then restore its level.
+
+	The automation drain's runs read documents that other requests keep saving. Under a
+	repeatable-read snapshot taken at the start of a commit group, the TimestampMismatchError retry
+	rereads the same stale row, and MariaDB 11.6+ (innodb_snapshot_isolation) rejects the locking
+	read in save() outright. The owner sweep uses it so its scans don't lock rows they don't change.
+	"""
+	if frappe.db.db_type not in ("mariadb", "postgres"):
+		yield
+		return
+	previous = _session_isolation()
+	_set_session_isolation("READ COMMITTED")
+	try:
+		yield
+	finally:
+		_set_session_isolation(previous)
+
+
+def _session_isolation() -> str:
+	if frappe.db.db_type == "postgres":
+		level = frappe.db.sql("SHOW default_transaction_isolation")[0][0]
+	else:
+		level = frappe.db.sql("SELECT @@SESSION.tx_isolation")[0][0]
+	return level.replace("-", " ").upper()
+
+
+def _set_session_isolation(level):
+	if level not in ISOLATION_LEVELS:
+		return
+	# Takes effect from the next transaction. `level` is one of the fixed ISOLATION_LEVELS.
+	if frappe.db.db_type == "postgres":
+		frappe.db.sql(f"SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL {level}")  # nosemgrep
+	else:
+		frappe.db.sql(f"SET SESSION TRANSACTION ISOLATION LEVEL {level}")  # nosemgrep

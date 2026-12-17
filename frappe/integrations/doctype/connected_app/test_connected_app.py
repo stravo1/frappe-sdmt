@@ -11,6 +11,7 @@ from frappe.integrations.doctype.social_login_key.test_social_login_key import (
 )
 from frappe.integrations.doctype.token_cache.token_cache import TokenCache
 from frappe.tests import IntegrationTestCase
+from frappe.tests.utils import delete_committed_docs
 from frappe.tests.utils.test_capabilities import TestService, requires_test_service
 
 
@@ -20,6 +21,7 @@ def get_user(usr, pwd):
 	user.enabled = 1
 	user.first_name = "_Test"
 	user.new_password = pwd
+	user.send_welcome_email = 0
 	user.roles = []
 	user.append("roles", {"doctype": "Has Role", "parentfield": "roles", "role": "System Manager"})
 	user.insert()
@@ -108,18 +110,18 @@ class TestConnectedApp(IntegrationTestCase):
 	def complete_web_application_flow(self):
 		"""Simulate a logged in user who opens the authorization URL and store the token."""
 		with requests.Session() as session:
-			with session.get(
+			with session.post(
 				urljoin(self.base_url, "/api/method/login"),
-				params={"usr": self.user_name, "pwd": self.user_password},
+				data={"usr": self.user_name, "pwd": self.user_password},
 				timeout=30,
 			) as first_login:
 				self.assertEqual(first_login.status_code, 200)
 
 			self._start_fresh_database_write()
-			authorization_url = self.connected_app.initiate_web_application_flow(user=self.user_name)
+			authorization_url = self.connected_app.initiate_web_application_flow(user=self.user.name)
 			# Save the committed Token Cache reference early so tearDown can remove
 			# it even when a following HTTP request fails.
-			self.token_cache = self.connected_app.get_token_cache(self.user_name)
+			self.token_cache = self.connected_app.get_token_cache(self.user.name)
 			# The callback runs in the web process and needs to update this row.
 			frappe.db.rollback()
 
@@ -140,12 +142,12 @@ class TestConnectedApp(IntegrationTestCase):
 		token = self.token_cache.get_password("access_token")
 		self.assertNotEqual(token, None)
 
-		with self.connected_app.get_oauth2_session(self.user_name) as oauth2_session:
+		with self.connected_app.get_oauth2_session(self.user.name) as oauth2_session:
 			frappe.db.rollback()
 			with oauth2_session.get(
 				urljoin(self.base_url, "/api/method/frappe.auth.get_logged_user"), timeout=30
 			) as response:
-				self.assertEqual(response.json().get("message"), self.user_name)
+				self.assertEqual(response.json().get("message"), self.user.name)
 
 	def test_concurrent_refresh_skips_redundant_call(self):
 		"""A refresh must be skipped if another worker already refreshed the token."""
@@ -169,7 +171,7 @@ class TestConnectedApp(IntegrationTestCase):
 			) as session_spy,
 			patch.object(TokenCache, "reload", reload_as_fresh),
 		):
-			self.connected_app.get_active_token(self.user_name)
+			self.connected_app.get_active_token(self.user.name)
 
 		session_spy.assert_not_called()
 
@@ -236,34 +238,14 @@ class TestConnectedApp(IntegrationTestCase):
 
 		with self.set_user(reader.name):
 			self.assertFalse(has_token(self.connected_app.name))
-			self.assertRaises(frappe.PermissionError, has_token, self.connected_app.name, self.user_name)
+			self.assertRaises(frappe.PermissionError, has_token, self.connected_app.name, self.user.name)
 
 	def tearDown(self):
-		def delete_if_exists(attribute):
-			doc = getattr(self, attribute, None)
-			if doc:
-				doc.delete(force=True)
-
-		self._start_fresh_database_write()
-
-		delete_if_exists("token_cache")
-		delete_if_exists("connected_app")
-
-		if getattr(self, "oauth_client", None):
-			tokens = frappe.get_all("OAuth Bearer Token", filters={"client": self.oauth_client.name})
-			for token in tokens:
-				doc = frappe.get_doc("OAuth Bearer Token", token.name)
-				doc.delete()
-
-			codes = frappe.get_all("OAuth Authorization Code", filters={"client": self.oauth_client.name})
-			for code in codes:
-				doc = frappe.get_doc("OAuth Authorization Code", code.name)
-				doc.delete()
-
-		frappe.db.commit()
-
-		self._start_fresh_database_write()
-		delete_if_exists("user")
-		delete_if_exists("oauth_client")
-
-		frappe.db.commit()
+		if token_cache := getattr(self, "token_cache", None):
+			delete_committed_docs("Token Cache", token_cache.name)
+		delete_committed_docs("Connected App", self.connected_app.name)
+		client = self.oauth_client.name
+		for doctype in ("OAuth Bearer Token", "OAuth Authorization Code"):
+			delete_committed_docs(doctype, *frappe.get_all(doctype, {"client": client}, pluck="name"))
+		delete_committed_docs("OAuth Client", client)
+		delete_committed_docs("User", self.user.name)

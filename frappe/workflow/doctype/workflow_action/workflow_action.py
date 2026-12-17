@@ -129,7 +129,7 @@ def process_workflow_actions(doc, state):
 		)
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET"], rate_limit=None)  # nosemgrep: guest-whitelisted-method
 def apply_action(
 	action: str,
 	doctype: str,
@@ -156,7 +156,7 @@ def apply_action(
 		return_link_expired_page(doc, doc_workflow_state)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET"])  # opened from the approve/reject links in workflow emails
 def confirm_action(doctype: str, docname: str | int, user: str, action: str):
 	if not verify_request():
 		return

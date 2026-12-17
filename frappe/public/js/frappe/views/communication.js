@@ -1,7 +1,8 @@
 // Copyright (c) 2018, Frappe Technologies Pvt. Ltd. and Contributors
 // MIT License. See license.txt
 
-import localforage from "localforage";
+const get_localforage = () =>
+	frappe.require("localforage.bundle.js").then(() => frappe.localforage);
 
 frappe.last_edited_communication = {};
 const separator_element = "<div>---</div>";
@@ -24,6 +25,7 @@ frappe.views.CommunicationComposer = class {
 		this.dialog = new frappe.ui.Dialog({
 			title: this.title || this.subject || __("New Email"),
 			no_submit_on_enter: true,
+			backdrop: false,
 			fields: this.get_fields(),
 			primary_action_label: __("Send", null, "Send Email"),
 			primary_action() {
@@ -55,7 +57,6 @@ frappe.views.CommunicationComposer = class {
 	setup_composer_shell() {
 		const $wrapper = this.dialog.$wrapper;
 		$wrapper.addClass("email-composer-modal");
-		$wrapper.attr("data-backdrop", "false");
 
 		this.$fullscreen_btn = $wrapper
 			.find(".btn-modal-minimize")
@@ -152,14 +153,14 @@ frappe.views.CommunicationComposer = class {
 					</div>
 					<div class="flex items-center justify-between gap-2 px-4 py-2 border-t">
 						<div class="email-composer-icon-row flex items-center gap-2">
-							<div class="dropdown">
-								${frappe.ui.button.html({
-									icon: "ellipsis",
-									variant: "ghost",
-									title: __("More options"),
-									attrs: { "data-toggle": "dropdown" },
-								})}
-								<div class="dropdown-menu dropdown-menu-right email-composer-more-menu">
+							${frappe.ui.button.html({
+								icon: "ellipsis",
+								variant: "ghost",
+								title: __("More options"),
+								css_class: "email-composer-more-btn",
+							})}
+							<div class="hidden">
+								<div class="email-composer-more-menu">
 									<div class="dropdown-item email-composer-menu-toggle switch-control" data-action="send-read-receipt" role="switch" tabindex="0" aria-checked="false">
 										${frappe.utils.icon("mail-open", "sm")}
 										<span>${__("Send read receipt")}</span>
@@ -377,6 +378,13 @@ frappe.views.CommunicationComposer = class {
 
 		bindCheckIcon("send-me-a-copy", "send_me_a_copy");
 		bindCheckIcon("send-read-receipt", "send_read_receipt");
+		const more_menu = this.$composer.find(".email-composer-more-menu")[0];
+		new frappe.ui.Popover({
+			trigger: this.$composer.find(".email-composer-more-btn"),
+			content: () => more_menu,
+			align: "end",
+			css_class: "email-composer-more-popover",
+		});
 
 		const $formatBtn = frappe.ui.button({
 			icon: "type",
@@ -400,7 +408,7 @@ frappe.views.CommunicationComposer = class {
 				},
 				options: () =>
 					formats.map((format) => ({
-						label: format,
+						label: __(format),
 						selected:
 							!!fields.attach_document_print.get_value() &&
 							fields.select_print_format.get_value() === format,
@@ -718,8 +726,8 @@ frappe.views.CommunicationComposer = class {
 			)?.default_print_language;
 		}
 
-		let lang = document_lang || print_format_lang || frappe.boot.lang;
-		this.dialog.set_value("print_language", lang);
+		let lang = this.print_language || document_lang || print_format_lang || frappe.boot.lang;
+		this.dialog.set_value("print_language", lang).then(() => this.render_print_card_meta());
 	}
 
 	show_template_banner(template_name) {
@@ -1095,6 +1103,10 @@ frappe.views.CommunicationComposer = class {
 		$more.remove();
 	}
 
+	is_own_email(sender) {
+		return [cstr(sender), frappe.session.user_email].includes(this.last_email.sender);
+	}
+
 	setup_recipients_if_reply() {
 		if (!this.is_a_reply || !this.last_email) return;
 		let sender = this.dialog.get_value("sender");
@@ -1105,7 +1117,7 @@ frappe.views.CommunicationComposer = class {
 			bcc: this.dialog.fields_dict.bcc,
 		};
 		// If same user replies to their own email, set recipients to last email recipients
-		if (this.last_email.sender == sender) {
+		if (this.is_own_email(sender)) {
 			fields.recipients.set_value(this.as_recipient_list(this.last_email.recipients));
 			if (this.reply_all) {
 				fields.cc.set_value(this.as_recipient_list(this.last_email.cc));
@@ -1115,18 +1127,11 @@ frappe.views.CommunicationComposer = class {
 			fields.recipients.set_value(this.as_recipient_list(this.last_email.sender));
 			if (this.reply_all) {
 				// if sending reply add ( last email's recipients - sender's email_id ) to cc.
-				const recipients = this.last_email.recipients.split(",").map((r) => r.trim());
-				if (!this.cc) {
-					this.cc = "";
+				const cc = frappe.utils.split_emails(this.cc);
+				for (const r of frappe.utils.split_emails(this.last_email.recipients)) {
+					if (!cc.includes(r)) cc.push(r);
 				}
-				const cc_array = this.cc.split(",").map((r) => r.trim());
-				if (this.cc && !this.cc.endsWith(", ")) {
-					this.cc += ", ";
-				}
-				this.cc += recipients
-					.filter((r) => !cc_array.includes(r) && r != sender)
-					.join(", ");
-				this.cc = this.cc.replace(sender + ", ", "");
+				this.cc = cc.filter((r) => frappe.utils.extract_email(r) != sender).join(", ");
 				fields.cc.set_value(this.as_recipient_list(this.cc));
 			}
 		}
@@ -1138,7 +1143,7 @@ frappe.views.CommunicationComposer = class {
 		if (!this.forward && !this.recipients && this.last_email) {
 			this.recipients = this.last_email.sender;
 			// If same user replies to their own email, set recipients to last email recipients
-			if (this.last_email.sender == this.sender) {
+			if (this.is_own_email(this.sender)) {
 				this.recipients = this.last_email.recipients;
 			}
 
@@ -1152,19 +1157,16 @@ frappe.views.CommunicationComposer = class {
 			this.recipients = this.frm && this.frm.timeline.get_recipient();
 		}
 
+		let is_reply = Boolean(this.last_email);
 		if (!this.subject && this.frm) {
 			// get subject from last communication
 			const last = this.frm.timeline.get_last_email();
 
 			if (last) {
 				this.subject = last.subject;
+				is_reply = true;
 				if (!this.recipients) {
 					this.recipients = last.sender;
-				}
-
-				// prepend "Re:"
-				if (strip(this.subject.toLowerCase().split(":")[0]) != "re") {
-					this.subject = __("Re: {0}", [this.subject]);
 				}
 			}
 
@@ -1185,6 +1187,22 @@ frappe.views.CommunicationComposer = class {
 			// converting to str for int names
 			if (!cstr(this.subject).includes(identifier)) {
 				this.subject = `${this.subject} (${identifier})`;
+			}
+		}
+
+		if (is_reply && this.subject) {
+			const add_prefix = (subject) =>
+				this.forward ? __("Fw: {0}", [subject]) : __("Re: {0}", [subject]);
+			const prefix = this.forward ? /^\s*fwd?\s*:/i : /^\s*re\s*:/i;
+			const translated_prefix = add_prefix("").trim().toLowerCase();
+			if (
+				!prefix.test(this.subject) &&
+				!this.subject.trim().toLowerCase().startsWith(translated_prefix)
+			) {
+				this.subject = add_prefix(this.subject);
+				if (!this.title) {
+					this.dialog.set_title(this.subject);
+				}
 			}
 		}
 
@@ -1232,7 +1250,8 @@ frappe.views.CommunicationComposer = class {
 
 	async set_values() {
 		for (const fieldname of ["recipients", "cc", "bcc"]) {
-			await this.dialog.set_value(fieldname, this.as_recipient_list(this[fieldname]));
+			const recipients = this.as_recipient_list(this[fieldname]);
+			if (recipients.length) await this.dialog.set_value(fieldname, recipients);
 		}
 		await this.dialog.set_value("sender", this.sender || "");
 
@@ -1288,6 +1307,9 @@ frappe.views.CommunicationComposer = class {
 
 		if (this.print_format) delete last_edited.select_print_format;
 		if (this.letter_head != null) delete last_edited.select_letter_head;
+		if (this.print_language) delete last_edited.print_language;
+		if (this.attach_document_print != null && !this.attach_document_print)
+			delete last_edited.attach_document_print;
 		await this.dialog.set_values(last_edited);
 		this.content_set = true;
 	}
@@ -1319,7 +1341,7 @@ frappe.views.CommunicationComposer = class {
 		const fields = this.dialog.fields_dict;
 		const lang = fields.print_language?.get_value() || "";
 		const parts = [
-			fields.select_print_format?.get_value(),
+			__(fields.select_print_format?.get_value()),
 			fields.select_letter_head?.get_value(),
 			this._language_labels?.[lang] || lang,
 		];
@@ -1381,6 +1403,7 @@ frappe.views.CommunicationComposer = class {
 					fieldtype: "Link",
 					options: "Letter Head",
 					default: fields.select_letter_head?.get_value(),
+					get_query: () => ({ filters: { letter_head_for: "DocType" } }),
 				},
 				{
 					label: __("Print Language"),
@@ -1430,7 +1453,11 @@ frappe.views.CommunicationComposer = class {
 			return;
 		}
 		frappe.db
-			.get_value("Letter Head", { disabled: 0, is_default: 1 }, "name")
+			.get_value(
+				"Letter Head",
+				{ disabled: 0, is_default: 1, letter_head_for: "DocType" },
+				"name"
+			)
 			.then(({ message }) => {
 				if (message?.name) {
 					this.dialog.set_value("select_letter_head", message.name);
@@ -1671,13 +1698,17 @@ frappe.views.CommunicationComposer = class {
 	}
 
 	save_item_in_local_forage(key, value) {
-		localforage.setItem(key, value).catch((e) => {
-			if (e) {
-				// silently fail
-				console.log(e);
-				console.warn("[Communication] IndexedDB is full. Cannot save communication draft"); // eslint-disable-line
-			}
-		});
+		get_localforage()
+			.then((localforage) => localforage.setItem(key, value))
+			.catch((e) => {
+				if (e) {
+					// silently fail
+					console.log(e);
+					console.warn(
+						"[Communication] IndexedDB is full. Cannot save communication draft"
+					); // eslint-disable-line
+				}
+			});
 	}
 
 	clear_cache() {
@@ -1688,15 +1719,19 @@ frappe.views.CommunicationComposer = class {
 	delete_saved_draft() {
 		if (this.dialog && this.frm) {
 			for (const suffix of ["", "_use_html"]) {
-				localforage.removeItem(this.frm.doctype + this.frm.docname + suffix).catch((e) => {
-					if (e) {
-						// silently fail
-						console.log(e);
-						console.warn(
-							"[Communication] IndexedDB is full. Cannot save message as draft"
-						);
-					}
-				});
+				get_localforage()
+					.then((localforage) =>
+						localforage.removeItem(this.frm.doctype + this.frm.docname + suffix)
+					)
+					.catch((e) => {
+						if (e) {
+							// silently fail
+							console.log(e);
+							console.warn(
+								"[Communication] IndexedDB is full. Cannot save message as draft"
+							);
+						}
+					});
 			}
 		}
 	}
@@ -1859,6 +1894,7 @@ frappe.views.CommunicationComposer = class {
 		let message = this.message || "";
 		if (!message && this.frm) {
 			const { doctype, docname } = this.frm;
+			const localforage = await get_localforage();
 			message = (await localforage.getItem(doctype + docname)) || "";
 			const use_html = (await localforage.getItem(doctype + docname + "_use_html")) || 0;
 			await this.dialog.set_value("use_html", use_html);
@@ -1883,7 +1919,7 @@ frappe.views.CommunicationComposer = class {
 	async get_signature(sender_email) {
 		let signature = frappe.boot.user.email_signature;
 
-		if (!signature) {
+		if (!signature && frappe.model.can_read("Email Account")) {
 			let filters = {
 				add_signature: 1,
 			};

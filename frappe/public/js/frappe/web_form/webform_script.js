@@ -60,7 +60,10 @@ frappe.ready(function () {
 		web_form_doc.web_form_fields.forEach((df, index) => {
 			df.is_web_form = true;
 			df.fieldname = df.fieldname || `__field_${index}`;
-			df.read_only = df.read_only || (!web_form_doc.is_new && !web_form_doc.in_edit_mode);
+			if (!web_form_doc.is_new && !web_form_doc.in_edit_mode) {
+				df.read_only = 1;
+				delete df.read_only_depends_on;
+			}
 			if (df.fieldtype === "Table") {
 				df.get_data = () => {
 					let data = [];
@@ -75,6 +78,7 @@ frappe.ready(function () {
 						field.only_select = true;
 					}
 					field.is_web_form = true;
+					setup_attach_options(field);
 				});
 
 				if (df.fieldtype === "Attach") {
@@ -96,12 +100,16 @@ frappe.ready(function () {
 			if (df.fieldtype === "Table MultiSelect") {
 				df.ignore_link_validation = true;
 			}
-			if (["Attach", "Attach Image"].includes(df.fieldtype)) {
-				if (typeof df.options !== "object") {
-					df.options = {};
-				}
-				df.options.disable_file_browser = true;
-			}
+			setup_attach_options(df);
 		});
+	}
+
+	function setup_attach_options(df) {
+		if (!["Attach", "Attach Image"].includes(df.fieldtype)) return;
+		if (!df.options || typeof df.options !== "object") {
+			df.options = {};
+		}
+		df.options.disable_file_browser = true;
+		df.options.allow_google_drive = false;
 	}
 });

@@ -83,6 +83,37 @@ test.describe("FileUploader", () => {
 		await expect(page.locator(".modal:visible")).toHaveCount(0);
 	});
 
+	test("retrying a failed upload skips the files already uploaded", async ({ page, desk }) => {
+		const uploads = [];
+		await page.route("**/api/method/upload_file", (route) => {
+			const name = route
+				.request()
+				.postData()
+				.match(/filename="([^"]+)"/)[1];
+			uploads.push(name);
+			const first_try = uploads.filter((upload) => upload === name).length === 1;
+			return name === "second.json" && first_try
+				? route.fulfill({ status: 413, body: "{}" })
+				: route.continue();
+		});
+
+		const dialog = await open_upload_dialog(page, desk);
+		await dialog.locator("input[type=file]").setInputFiles(
+			["first.json", "second.json"].map((name) => ({
+				name,
+				mimeType: "application/json",
+				buffer: fs.readFileSync(example_file),
+			}))
+		);
+		const upload_button = dialog.getByRole("button", { name: "Upload", exact: true });
+		await upload_button.click();
+		await expect(dialog).toContainText("Size exceeds the maximum allowed file size.");
+		await upload_button.click();
+
+		await expect(page.locator(".modal:visible")).toHaveCount(0);
+		expect(uploads).toEqual(["first.json", "second.json", "second.json"]);
+	});
+
 	test.describe("Public file upload restriction", () => {
 		const test_user = "test_file_uploader@example.com";
 		const test_password = "test_password";
@@ -122,12 +153,15 @@ test.describe("FileUploader", () => {
 				user: test_user,
 				role: "System Manager",
 			});
-			await admin.set_value("User", test_user, { new_password: test_password });
+			await admin.set_value("User", await admin.user_id(test_user), {
+				new_password: test_password,
+			});
 		});
 
 		test.afterAll(async ({ admin }) => {
 			await set_restriction(admin, original_setting);
-			await admin.remove_doc("User", test_user, true);
+			const user = await admin.user_id(test_user);
+			if (user) await admin.remove_doc("User", user, true);
 		});
 
 		test("should show checkbox and toggle when setting is disabled for System Manager", async ({

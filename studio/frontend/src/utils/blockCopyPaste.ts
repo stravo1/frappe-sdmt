@@ -1,19 +1,19 @@
 import { dialog, toast, call } from "frappe-ui"
 import useStudioStore from "@/stores/studioStore"
 import useCanvasStore from "@/stores/canvasStore"
-import { usePageScope } from "@/stores/codeStore"
-import useComponentStore from "@/stores/componentStore"
+import { usePageScope } from "@/runtime/stores/codeStore"
+import useComponentStore from "@/runtime/stores/componentStore"
 import { studioPages } from "@/data/studioPages"
-import { hasPageScript as hasCompiledPageScript } from "@/data/studioPageScripts"
+import { hasBuiltPageScript } from "@/runtime/data/studioPageScripts"
 import {
 	showPasteConflictDialog,
 	type PasteConflictChoice,
 	type PasteConflictKind,
 } from "@/components/PasteConflictDialog.vue"
 import PasteWarningToast from "@/components/PasteWarningToast.vue"
-import { getBlockCopy, getBlockCopyWithoutParent, getBlockInstance, isJSONString } from "@/utils/serializer"
+import { getBlockCopy, getBlockCopyWithoutParent, getBlockInstance, isJSONString } from "@/runtime/utils/serializer"
 import { setClipboardData } from "@/utils/helpers"
-import Block from "@/utils/block"
+import Block from "@/runtime/utils/block"
 import type { BlockOptions } from "@/types"
 
 const CLIPBOARD_FORMAT = "studio-copied-blocks"
@@ -40,7 +40,7 @@ interface ClipboardSource {
 	origin: string
 	app: string
 	page: string
-	hasPageScript: boolean
+	usesPageScript: boolean
 }
 
 interface ClipboardPayload extends Partial<Dependencies> {
@@ -95,9 +95,8 @@ export function copyBlocks(e: ClipboardEvent) {
 			{
 				label: "No, just blocks",
 				onClick: () => {
-					return writeClipboardPayload(
-						Promise.resolve({ blocks: getSelectedBlockCopies(), source: getClipboardSource() }),
-					)
+					const blocks = getSelectedBlockCopies()
+					return writeClipboardPayload(Promise.resolve({ blocks, source: getClipboardSource(blocks) }))
 				},
 			},
 			{
@@ -115,7 +114,7 @@ export function copySelectedBlocks(e: ClipboardEvent) {
 	const blocks = getSelectedBlockCopies()
 	if (!blocks.length) return
 	e.preventDefault()
-	const source = getClipboardSource()
+	const source = getClipboardSource(blocks)
 
 	if (!usesComponents(blocks) && !usesPageData(blocks)) {
 		setClipboardData({ blocks, source }, e, CLIPBOARD_FORMAT)
@@ -181,19 +180,28 @@ async function createDataSource(resource: DataSourceClipboardPayload) {
 	}
 }
 
-function getClipboardSource(): ClipboardSource {
+function getClipboardSource(blocks: BlockOptions[]): ClipboardSource {
 	const store = useStudioStore()
 	const page = store.activePage!
 	return {
 		origin: window.location.origin,
 		app: store.activeApp!.name,
 		page: page.name,
-		hasPageScript: Boolean(page.script?.trim()) || hasCompiledPageScript(page.name),
+		usesPageScript: usesPageScript(blocks, page),
 	}
 }
 
+function usesPageScript(blocks: BlockOptions[], page: { name: string; script?: string }): boolean {
+	if (!page.script?.trim() && !hasBuiltPageScript(page.name)) return false
+	const pageScope = usePageScope()
+	// Without the names the script returned, assume the blocks use them.
+	if (!pageScope.pageScriptReady || pageScope.pageScriptError) return true
+	const text = JSON.stringify(blocks)
+	return Object.keys(pageScope.pageScriptBindings).some((name) => text.includes(name))
+}
+
 function isPageScriptExcluded(source?: ClipboardSource): boolean {
-	if (source?.hasPageScript !== true) return false
+	if (source?.usesPageScript !== true) return false
 	const store = useStudioStore()
 	const isSamePage =
 		source.origin === window.location.origin &&
@@ -410,7 +418,7 @@ async function createMissingDependencies(
 	)
 	if (store.activePage?.name === pageName) store.syncPageModified(result)
 	if (components?.length && overwriteConflicts) {
-		await Promise.all(components.map(({ name }) => useComponentStore().reloadComponent(name)))
+		await Promise.all(components.map(({ component_id }) => useComponentStore().reloadComponent(component_id)))
 	}
 	if (files?.length) await store.setCustomComponents()
 	if (resources?.length || variables?.length) {

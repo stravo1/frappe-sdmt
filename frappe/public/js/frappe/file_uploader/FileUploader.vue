@@ -14,7 +14,7 @@
 					{{ __("Drag and drop files here or upload from") }}
 				</div>
 				<div class="mt-3 text-center">
-					<button class="btn btn-file-upload" @click="browse_files">
+					<button class="btn-file-upload" @click="browse_files">
 						<svg
 							width="30"
 							height="30"
@@ -65,7 +65,7 @@
 						:accept="(restrictions.allowed_file_types || []).join(', ')"
 					/>
 					<button
-						class="btn btn-file-upload"
+						class="btn-file-upload"
 						v-if="!disable_file_browser"
 						@click="show_file_browser = true"
 					>
@@ -94,7 +94,7 @@
 						<div class="mt-1">{{ __("Library") }}</div>
 					</button>
 					<button
-						class="btn btn-file-upload"
+						class="btn-file-upload"
 						v-if="allow_web_link"
 						@click="show_web_link = true"
 					>
@@ -127,11 +127,7 @@
 						</svg>
 						<div class="mt-1">{{ __("Link") }}</div>
 					</button>
-					<button
-						v-if="allow_take_photo"
-						class="btn btn-file-upload"
-						@click="capture_image"
-					>
+					<button v-if="allow_take_photo" class="btn-file-upload" @click="capture_image">
 						<svg
 							width="30"
 							height="30"
@@ -151,7 +147,7 @@
 					</button>
 					<button
 						v-if="allow_google_drive && google_drive_settings.enabled"
-						class="btn btn-file-upload"
+						class="btn-file-upload"
 						@click="show_google_drive_picker"
 					>
 						<svg width="30" height="30">
@@ -164,7 +160,7 @@
 						<div class="mt-1">{{ __("Google Drive") }}</div>
 					</button>
 					<template v-for="option in additional_upload_handlers">
-						<button class="btn btn-file-upload" @click="option.wrappedAction">
+						<button class="btn-file-upload" @click="option.wrappedAction">
 							<svg
 								v-if="typeof option.icon === 'string'"
 								v-html="option.icon"
@@ -207,26 +203,19 @@
 					@toggle_image_cropper="toggle_image_cropper(i)"
 				/>
 			</div>
-			<div
-				class="flex align-items-center justify-content-end mt-3"
-				v-if="show_upload_button && currently_uploading === -1"
+			<button
+				v-if="can_upload && allow_multiple"
+				class="btn btn-default btn-sm mt-2"
+				@click="browse_files"
 			>
-				<button class="btn btn-primary btn-sm" @click="() => upload_files()">
-					<span v-if="files.length === 1">
-						{{ __("Upload file") }}
-					</span>
-					<span v-else>
-						{{ __("Upload {0} files", [files.length]) }}
-					</span>
-				</button>
-			</div>
+				{{ __("Add more") }}
+			</button>
 		</div>
 		<ImageCropper
 			v-if="show_image_cropper && wrapper_ready"
 			:file="files[crop_image_with_index]"
 			:fixed_aspect_ratio="restrictions.crop_image_aspect_ratio"
 			@toggle_image_cropper="toggle_image_cropper(-1)"
-			@upload_after_crop="trigger_upload = true"
 		/>
 		<FileBrowser
 			ref="file_browser"
@@ -234,6 +223,19 @@
 			@hide-browser="show_file_browser = false"
 		/>
 		<WebLink ref="web_link" v-if="show_web_link" @hide-web-link="show_web_link = false" />
+		<div class="flex items-center justify-end mt-3" v-if="can_upload">
+			<button class="btn btn-primary btn-sm" @click="upload_from_button">
+				<span v-if="show_file_browser || show_web_link">
+					{{ __("Upload") }}
+				</span>
+				<span v-else-if="pending_files.length === 1">
+					{{ __("Upload file") }}
+				</span>
+				<span v-else>
+					{{ __("Upload {0} files", [pending_files.length]) }}
+				</span>
+			</button>
+		</div>
 	</div>
 </template>
 
@@ -266,6 +268,9 @@ const props = defineProps({
 		default: null,
 	},
 	fieldname: {
+		default: null,
+	},
+	field_doctype: {
 		default: null,
 	},
 	folder: {
@@ -312,6 +317,9 @@ const props = defineProps({
 	allow_google_drive: {
 		default: true,
 	},
+	before_other_picker: {
+		default: null,
+	},
 	additional_upload_handlers: {
 		default: [],
 	},
@@ -328,7 +336,6 @@ let show_file_browser = ref(false);
 let show_web_link = ref(false);
 let show_image_cropper = ref(false);
 let crop_image_with_index = ref(-1);
-let trigger_upload = ref(false);
 let close_dialog = ref(false);
 let hide_dialog_footer = ref(false);
 let allow_take_photo = ref(false);
@@ -519,6 +526,7 @@ function check_restrictions(file) {
 }
 
 function upload_files() {
+	let promise;
 	if (show_file_browser.value) {
 		promise = upload_via_file_browser();
 	} else if (show_web_link.value) {
@@ -529,9 +537,15 @@ function upload_files() {
 		frappe.msgprint(__("Please select a file first."));
 		promise = Promise.reject();
 	} else {
-		promise = frappe.run_serially(files.value.map((file, i) => () => upload_file(file, i)));
+		promise = frappe.run_serially(
+			pending_files.value.map((file) => () => upload_file(file, files.value.indexOf(file)))
+		);
 	}
 	return promise;
+}
+function upload_from_button() {
+	// the error is already on screen; the button comes back for another try
+	Promise.resolve(upload_files()).catch(() => (currently_uploading.value = -1));
 }
 function upload_via_file_browser() {
 	let selected_file = file_browser.value.selected_node;
@@ -574,6 +588,8 @@ function return_as_dataurl() {
 }
 async function upload_file(file, i) {
 	currently_uploading.value = i;
+	file.failed = false;
+	file.error_message = null;
 
 	const CHUNK_SIZE = frappe.boot.file_chunk_size || 25 * 1024 * 1024;
 
@@ -620,6 +636,7 @@ async function upload_file(file, i) {
 						} catch (e) {
 							r = xhr.responseText;
 						}
+						frappe.request.cleanup({}, r);
 
 						file.doc = file_doc;
 						if (props.on_success) {
@@ -637,10 +654,13 @@ async function upload_file(file, i) {
 					reject();
 					file.failed = true;
 					let response = parse_error_response(xhr.responseText);
-					file.error_message = __("Not permitted. {0}.", [response.error_message || ""]);
+					file.error_message = response.error_message
+						? __("Not permitted. {0}.", [response.error_message])
+						: __("Not permitted");
 					if (response.server_messages.length) {
 						file.error_message += `\n${response.server_messages.join("\n")}`;
 					}
+					show_upload_error(file);
 				} else if (xhr.status === 413) {
 					reject();
 					file.failed = true;
@@ -653,16 +673,7 @@ async function upload_file(file, i) {
 					file.error_message = response.server_messages.length
 						? response.server_messages.join("\n")
 						: __("File upload failed.");
-
-					if (show_web_link.value && web_link.value && file.file_url) {
-						web_link.value.invalid_input(__(file.error_message));
-					} else if (!files.value.includes(file)) {
-						frappe.msgprint({
-							title: __("Upload Failed"),
-							message: __(file.error_message),
-							indicator: "red",
-						});
-					}
+					show_upload_error(file);
 				} else {
 					reject();
 					file.failed = true;
@@ -711,6 +722,7 @@ async function upload_file(file, i) {
 			if (props.doctype) form_data.append("doctype", props.doctype);
 			if (props.docname) form_data.append("docname", props.docname);
 			if (props.fieldname) form_data.append("fieldname", props.fieldname);
+			if (props.field_doctype) form_data.append("field_doctype", props.field_doctype);
 			if (props.method) form_data.append("method", props.method);
 			if (file.optimize) form_data.append("optimize", true);
 			if (props.attach_doc_image) {
@@ -733,6 +745,18 @@ async function upload_file(file, i) {
 	}
 }
 
+function show_upload_error(file) {
+	if (show_web_link.value && web_link.value && file.file_url) {
+		web_link.value.invalid_input(file.error_message);
+	} else if (!files.value.includes(file)) {
+		frappe.msgprint({
+			title: __("Upload Failed"),
+			message: file.error_message,
+			indicator: "red",
+		});
+	}
+}
+
 function parse_error_response(response_text) {
 	let error_message = "";
 	let server_messages = [];
@@ -743,16 +767,16 @@ function parse_error_response(response_text) {
 
 		try {
 			server_messages.push(
-				...JSON.parse(response._server_messages).map((m) => {
+				...JSON.parse(response._server_messages || "[]").map((m) => {
 					let parsed = JSON.parse(m);
 					return parsed.message;
 				})
 			);
 		} catch (e) {
-			console.warning("Failed to parse server message", e);
+			console.warn("Failed to parse server message", e);
 		}
 	} catch (e) {
-		console.warning("Failed to parse error response", e);
+		console.warn("Failed to parse error response", e);
 	}
 
 	return {
@@ -777,6 +801,7 @@ function capture_image() {
 }
 function show_google_drive_picker() {
 	close_dialog.value = true;
+	props.before_other_picker?.();
 	let google_drive = new GoogleDrivePicker({
 		pickerCallback: (data) => google_drive_callback(data),
 		...google_drive_settings.value,
@@ -800,6 +825,14 @@ function url_to_file(url, filename, mime_type) {
 }
 
 // computed
+let pending_files = computed(() => files.value.filter((file) => !file.request_succeeded));
+let can_upload = computed(
+	() =>
+		props.show_upload_button &&
+		currently_uploading.value === -1 &&
+		!show_image_cropper.value &&
+		(files.value.length > 0 || show_file_browser.value || show_web_link.value)
+);
 let upload_complete = computed(() => {
 	return (
 		files.value.length > 0 &&
@@ -831,6 +864,7 @@ defineExpose({
 	toggle_all_private,
 	wrapper_ready,
 	close_dialog,
+	hide_dialog_footer,
 });
 </script>
 
@@ -847,9 +881,19 @@ defineExpose({
 }
 
 .btn-file-upload {
-	background-color: transparent;
+	padding: calc(var(--spacing) * 1) calc(var(--spacing) * 2);
 	border: none;
-	box-shadow: none;
+	border-radius: var(--radius);
+	background-color: transparent;
+	color: var(--text-muted);
 	font-size: var(--text-xs);
+	line-height: 1.5;
+	cursor: pointer;
+}
+</style>
+
+<style>
+.file-uploader-dialog .modal-dialog {
+	max-width: 575px;
 }
 </style>

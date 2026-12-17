@@ -9,6 +9,10 @@
       "import": "./src/index.ts",
       "types": "./src/index.ts"
     },
+    "./socket": {
+      "import": "./src/socket.ts",
+      "types": "./src/socket.ts"
+    },
     "./FormLayout": {
       "import": "./src/components/FormLayout/index.ts",
       "types": "./src/components/FormLayout/index.ts"
@@ -17,9 +21,29 @@
       "import": "./src/components/ActivityTimeline/index.ts",
       "types": "./src/components/ActivityTimeline/index.ts"
     },
+    "./FlowChat": {
+      "import": "./src/components/FlowChat/index.ts",
+      "types": "./src/components/FlowChat/index.ts"
+    },
     "./FileUpload": {
       "import": "./src/components/FileUpload/index.ts",
       "types": "./src/components/FileUpload/index.ts"
+    },
+    "./EmailAccounts": {
+      "import": "./src/components/EmailAccounts/index.ts",
+      "types": "./src/components/EmailAccounts/index.ts"
+    },
+    "./FlowSettings": {
+      "import": "./src/components/FlowSettings/index.ts",
+      "types": "./src/components/FlowSettings/index.ts"
+    },
+    "./IconPicker": {
+      "import": "./src/components/IconPicker/index.ts",
+      "types": "./src/components/IconPicker/index.ts"
+    },
+    "./Tag": {
+      "import": "./src/components/Tag/index.ts",
+      "types": "./src/components/Tag/index.ts"
     },
     "./InviteUser": {
       "import": "./src/components/InviteUser/index.ts",
@@ -32,6 +56,10 @@
     "./AutomationCanvas": {
       "import": "./src/components/AutomationCanvas/index.ts",
       "types": "./src/components/AutomationCanvas/index.ts"
+    },
+    "./AutomationBuilder": {
+      "import": "./src/components/AutomationBuilder/index.ts",
+      "types": "./src/components/AutomationBuilder/index.ts"
     },
     "./ListView": {
       "import": "./src/components/ListView/index.ts",
@@ -64,6 +92,10 @@
     "./fields": {
       "import": "./src/components/Fields/index.ts",
       "types": "./src/components/Fields/index.ts"
+    },
+    "./mobile": {
+      "import": "./src/mobile/index.ts",
+      "types": "./src/mobile/index.ts"
     },
     "./utils": {
       "import": "./src/utils/index.ts",
@@ -103,6 +135,7 @@
     "@vue-flow/core": "^1.48.2",
     "cropperjs": "^2.1.1",
     "dompurify": "^3.4.0",
+    "jsbarcode": "^3.11.0",
     "leaflet": "^1.9.4",
     "leaflet-draw": "^1.0.4",
     "leaflet.locatecontrol": "^0.89.0",
@@ -123,10 +156,14 @@
     "@codemirror/lint": "^6.0.0",
     "@codemirror/state": "^6.0.0",
     "@codemirror/view": "^6.0.0",
+    "@lobehub/icons-static-svg": "^1.94.0",
     "@vitejs/plugin-vue": ">=4",
     "@vueuse/core": ">=10.4.1",
     "autoprefixer": "^10.4.0",
-    "frappe-ui": ">=1.0.2",
+    "frappe-ui": ">=1.1.0",
+    "highlight.js": "^11.0.0",
+    "lowlight": "^3.3.0",
+    "socket.io-client": "^4.0.0",
     "tailwindcss": "^3.4.0",
     "typescript": ">=5",
     "vite": ">=4",
@@ -167,10 +204,19 @@
     "@codemirror/lint": {
       "optional": true
     },
+    "@lobehub/icons-static-svg": {
+      "optional": true
+    },
     "@vitejs/plugin-vue": {
       "optional": true
     },
     "autoprefixer": {
+      "optional": true
+    },
+    "highlight.js": {
+      "optional": true
+    },
+    "socket.io-client": {
       "optional": true
     },
     "tailwindcss": {
