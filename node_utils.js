@@ -18,6 +18,9 @@ function get_conf() {
 	// defaults
 	var conf = {
 		socketio_port: 9000,
+		// loopback: nginx or another proxy on the same server is the public side. Set socketio_host
+		// (or FRAPPE_SOCKETIO_HOST) to 0.0.0.0 only when the proxy runs on another host or container.
+		socketio_host: "127.0.0.1",
 	};
 
 	var read_config = function (file_path) {
@@ -49,6 +52,9 @@ function get_conf() {
 	}
 	if (process.env.FRAPPE_SOCKETIO_PORT) {
 		conf.socketio_port = process.env.FRAPPE_SOCKETIO_PORT;
+	}
+	if (process.env.FRAPPE_SOCKETIO_HOST) {
+		conf.socketio_host = process.env.FRAPPE_SOCKETIO_HOST;
 	}
 	if (process.env.FRAPPE_SOCKETIO_UDS) {
 		conf.socketio_uds = process.env.FRAPPE_SOCKETIO_UDS;
