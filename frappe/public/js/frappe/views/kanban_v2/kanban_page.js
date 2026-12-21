@@ -753,6 +753,8 @@ frappe.views.KanbanV2Page = class KanbanV2Page {
 		(this._quick_filter_fields || []).forEach((fn) => {
 			const f = page.fields_dict[fn];
 			if (f) {
+				f.datepicker?.destroy();
+				f.awesomplete?.destroy();
 				f.$wrapper && f.$wrapper.remove();
 				delete page.fields_dict[fn];
 			}
@@ -1348,7 +1350,7 @@ frappe.views.KanbanV2Page = class KanbanV2Page {
 		const wrap = document.createElement("div");
 		wrap.className = "inline-flex items-center gap-1";
 
-		wrap.appendChild(this.tag_badge(tags[0], "lg"));
+		wrap.appendChild(this.tag_badge(tags[0], "md"));
 
 		if (tags.length > 1) {
 			const more = document.createElement("span");
@@ -1362,30 +1364,10 @@ frappe.views.KanbanV2Page = class KanbanV2Page {
 		return wrap;
 	}
 
-	hash_theme(str) {
-		const themes = ["blue", "green", "amber", "red", "violet"];
-		let hash = 0;
-		const s = String(str || "");
-		for (let i = 0; i < s.length; i++) {
-			hash = (hash * 31 + s.charCodeAt(i)) % 997;
-		}
-		return themes[hash % themes.length];
-	}
-
-	tag_badge(tag, size = "md") {
+	tag_badge(tag, size = "sm") {
 		const MAX_TAG_CHARS = 15;
 		const label = tag.length > MAX_TAG_CHARS ? tag.slice(0, MAX_TAG_CHARS) + "…" : tag;
-		const $badge = frappe.ui.badge({
-			label,
-			theme: this.hash_theme(tag),
-			size,
-			title: tag,
-		});
-		frappe.tags.load_colors().then(() => {
-			const style = frappe.tags.color_style(tag);
-			if (style) $badge.removeAttr("data-theme").attr("style", style);
-		});
-		return $badge[0];
+		return frappe.tags.make(tag, { label, size })[0];
 	}
 
 	age_badge(card) {
@@ -2152,7 +2134,7 @@ frappe.views.KanbanV2Page = class KanbanV2Page {
 			icon.className = "text-ink-gray-5 shrink-0";
 			icon.innerHTML = frappe.utils.icon("tag", "sm");
 			right.appendChild(icon);
-			tags.forEach((tag) => right.appendChild(this.tag_badge(tag, "md")));
+			tags.forEach((tag) => right.appendChild(this.tag_badge(tag, "sm")));
 		}
 
 		if (comments || likes) {

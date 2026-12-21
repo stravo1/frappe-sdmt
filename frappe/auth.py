@@ -30,6 +30,7 @@ from frappe.twofactor import (
 	should_run_2fa,
 )
 from frappe.utils import cint, date_diff, datetime, today
+from frappe.utils.ip_network import get_client_ip
 from frappe.utils.password import (
 	MAX_PASSWORD_SIZE,
 	check_password,
@@ -81,17 +82,10 @@ class HTTPRequest:
 			frappe.local.request_ip = frappe.request.remote_addr
 			return
 
-		if frappe.get_request_header("X-Forwarded-For"):
-			frappe.local.request_ip = (frappe.get_request_header("X-Forwarded-For").split(",", 1)[0]).strip()
-
-		elif frappe.get_request_header("REMOTE_ADDR"):
-			frappe.local.request_ip = frappe.get_request_header("REMOTE_ADDR")
-
-		elif frappe.request and getattr(frappe.request, "remote_addr", None):
-			frappe.local.request_ip = frappe.request.remote_addr
-
-		else:
-			frappe.local.request_ip = "127.0.0.1"
+		request = frappe.request
+		peer = getattr(request, "remote_addr", None)
+		forwarded_for = request.headers.getlist("X-Forwarded-For") if request else []
+		frappe.local.request_ip = get_client_ip(peer, forwarded_for) or "127.0.0.1"
 
 	def set_cookies(self):
 		frappe.local.cookie_manager = CookieManager()
@@ -354,6 +348,9 @@ class LoginManager:
 			user, pwd = frappe.form_dict.get("usr"), frappe.form_dict.get("pwd")
 		if not (user and pwd):
 			self.fail(_("Incomplete login details"), user=user)
+		# a JSON body can send lists or numbers; answer them like any failed login
+		if not (isinstance(user, str) and isinstance(pwd, str)):
+			self.fail("Invalid login credentials")
 
 		validate_password_size(pwd)
 

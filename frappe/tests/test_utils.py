@@ -246,6 +246,11 @@ class TestFilters(IntegrationTestCase):
 		}
 		self.assertFalse(evaluate_filters(doc, [("last_password_reset_date", "Timespan", "today")]))
 
+	def test_time_comparison(self):
+		self.assertFalse(compare(time(8), "=", time(9), "Time"))
+		self.assertTrue(compare(time(8), "<", "09:00:00", "Time"))
+		self.assertTrue(compare(time(8, microsecond=1), "=", timedelta(hours=8, microseconds=1), "Time"))
+
 	def test_between_operator(self):
 		"""Test 'between' operator for inclusive range checks."""
 		# Numbers
@@ -650,6 +655,43 @@ class TestHTMLUtils(IntegrationTestCase):
 		# a payload at a realistic depth is still walked, not treated as one blob
 		nested_doc = json.dumps({"doc": {"items": [{"description": '<div class="x"><p>hi</p></div>'}]}})
 		self.assertEqual(sanitize_html_payload(nested_doc), nested_doc)
+
+	def test_sanitize_html_data_uri(self):
+		from frappe.utils.html_utils import sanitize_html, sanitize_html_payload
+
+		png = '<img src="data:image/png;base64,iVBORw0KGgo=">'
+		self.assertEqual(sanitize_html(png), png)
+		named = '<img src="data:image/png;filename=a.png;base64,iVBORw0KGgo=">'
+		self.assertEqual(sanitize_html(named), named)
+		payload = json.dumps({"description": f"<p>{png}</p>"})
+		self.assertEqual(sanitize_html_payload(payload), payload)
+
+		for unsafe in (
+			'<img src="data:image/svg+xml;base64,PHN2Zz4=">',
+			'<img src="data:text/html;base64,PHNjcmlwdD4=">',
+			'<img src="data:image/png;filename=a.exe;base64,iVBORw0KGgo=">',
+			'<img src="data:image/png;charset=x;base64,iVBORw0KGgo=">',
+			'<img src="data:image/png,<svg onload=alert(1)>">',
+			'<img src="&#100;ata:text/html,x">',
+			'<img srcset="data:image/png;base64,iVBORw0KGgo= 1x">',
+			'<a href="data:image/png;base64,iVBORw0KGgo=">x</a>',
+			'<a href="data:text/html,<script>alert(1)</script>">x</a>',
+			'<iframe src="data:text/html,<script>alert(1)</script>"></iframe>',
+		):
+			self.assertNotIn("data:", sanitize_html(unsafe).lower(), unsafe)
+
+		for unsafe in (
+			'<a href="da\tta:text/html,<script>alert(1)</script>">x</a>',
+			'<a href="da&#9;ta:text/html,x">x</a>',
+			'<a href="d\nata:text/html,x">x</a>',
+			'<a href="\x01data:text/html,x">x</a>',
+			'<img src="data\t:image/svg+xml;base64,PHN2Zz4=">',
+		):
+			self.assertNotIn("href", sanitize_html(unsafe), unsafe)
+			self.assertNotIn("src", sanitize_html(unsafe), unsafe)
+
+		for text in ('<img src="/a.png" alt="Data: sales chart">', '<span title="data: x">s</span>'):
+			self.assertEqual(sanitize_html(text), text)
 
 	def test_sanitize_svg(self):
 		from frappe.utils.html_utils import sanitize_svg

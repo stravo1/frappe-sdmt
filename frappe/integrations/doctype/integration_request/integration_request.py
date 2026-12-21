@@ -67,3 +67,14 @@ class IntegrationRequest(Document):
 			response = json.loads(response)
 		self.db_set("status", "Failed")
 		self.db_set("error", json.dumps(response, default=json_handler))
+
+
+def on_doctype_update():
+	fields = ["reference_doctype", "reference_docname"]
+	if not frappe.conf.cell:
+		frappe.db.add_index("Integration Request", fields)
+		return
+
+	with frappe.db.advisory_lock("schema:integration-request-reference-index", timeout=120):
+		frappe.db.add_index("Integration Request", fields)
+		frappe.db.commit()
