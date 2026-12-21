@@ -4,6 +4,7 @@ import os
 import time
 from collections.abc import Iterable
 from functools import partial
+from itertools import chain
 from multiprocessing.pool import Pool
 
 import frappe
@@ -69,7 +70,11 @@ class CellMigration:
 		migrate = partial(
 			migrate_site, self.cell.sites_path, before_schema=before_schema, skip_failing=self.skip_failing
 		)
-		for count, (site, apps, error, seconds) in enumerate(pool.imap_unordered(migrate, sites), 1):
+		# A pre-model-sync patch can make a shared table that is missing. The first site makes it alone,
+		# so the other sites find it and do not race to insert the same shared rows.
+		batches = [sites[:1], sites[1:]] if before_schema else [sites]
+		results = chain.from_iterable(pool.imap_unordered(migrate, batch) for batch in batches)
+		for count, (site, apps, error, seconds) in enumerate(results, 1):
 			print(
 				f"[{stage} schema {count}/{len(sites)}] {site} {'failed: ' + error if error else 'done'} "
 				f"in {seconds:.1f}s",
@@ -156,7 +161,7 @@ def sync_cell_schema(sites_path: str, site: str, apps: list[str]) -> str:
 
 def sync_doctypes(sites_path: str, site: str, apps: list[str]):
 	from frappe.database.postgres.schema import convert_json_columns
-	from frappe.model.sync import sync_for
+	from frappe.model.sync import remove_orphan_doctypes_of_app, sync_for
 	from frappe.modules.patch_handler import _patch_mode
 
 	try:
@@ -168,6 +173,7 @@ def sync_doctypes(sites_path: str, site: str, apps: list[str]):
 			_patch_mode(True)
 			for app in apps:
 				sync_for(app, doctypes_only=True)
+				remove_orphan_doctypes_of_app(app)
 			convert_json_columns(frappe.db.db_schema)
 			_patch_mode(False)
 		frappe.clear_cache()

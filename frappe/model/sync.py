@@ -195,11 +195,7 @@ def sync_site_rows_of_shared_meta(app_name):
 	from frappe.modules import load_doctype_module
 
 	with shared_meta(app_name):
-		doctypes = frappe.get_all(
-			"DocType",
-			filters={"module": ("in", frappe.get_module_list(app_name)), "custom": 0},
-			fields=["name", "module"],
-		)
+		doctypes = [doctype for doctype in get_app_doctypes(app_name) if doctype.has_file]
 		make_roles(
 			frappe.get_all(
 				"DocPerm", filters={"parent": ("in", [d.name for d in doctypes])}, pluck="role", distinct=True
@@ -210,6 +206,31 @@ def sync_site_rows_of_shared_meta(app_name):
 				load_doctype_module(doctype.name, doctype.module), "on_doctype_update", None
 			):
 				on_doctype_update()
+
+
+def remove_orphan_doctypes_of_app(app_name):
+	"""Delete the app's shared DocType rows whose file is gone, once for a cell, before its sites migrate."""
+	with shared_meta(app_name):
+		for doctype in get_app_doctypes(app_name):
+			if not doctype.has_file:
+				print(f"Deleting orphaned DocType {doctype.name}")
+				frappe.delete_doc("DocType", doctype.name, force=True, ignore_missing=True)
+	frappe.db.commit()
+
+
+def get_app_doctypes(app_name):
+	"""The app's standard DocTypes. `has_file` is False for an orphan, whose file is gone."""
+	from frappe.modules import get_doc_path
+
+	doctypes = frappe.get_all(
+		"DocType",
+		filters={"module": ("in", frappe.get_module_list(app_name)), "custom": 0},
+		fields=["name", "module"],
+	)
+	for doctype in doctypes:
+		path = get_doc_path(doctype.module, "DocType", doctype.name) / f"{frappe.scrub(doctype.name)}.json"
+		doctype.has_file = path.exists()
+	return doctypes
 
 
 def get_doc_files(files, start_path, doctypes=None):

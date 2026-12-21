@@ -1,11 +1,13 @@
+import io
 import os
 import tempfile
+from contextlib import redirect_stdout
 from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.cell import Cell
-from frappe.cell_migration import get_schema_sites, get_worker_pool
-from frappe.model.sync import sync_for
+from frappe.cell_migration import CellMigration, get_schema_sites, get_worker_pool
+from frappe.model.sync import get_app_doctypes, sync_for
 from frappe.tests import IntegrationTestCase
 from frappe.utils.doctor import get_sites_with_pending_jobs
 
@@ -45,6 +47,24 @@ class TestCellMigration(IntegrationTestCase):
 		)
 		sync_site_rows.assert_not_called()
 		import_icons.assert_not_called()
+
+	def test_stage_one_migrates_the_first_site_alone(self):
+		pool = MagicMock()
+		pool.imap_unordered.side_effect = lambda migrate, sites: [(site, [], None, 0) for site in sites]
+		migration = CellMigration(MagicMock())
+		with redirect_stdout(io.StringIO()):
+			list(migration.run_stage(pool, ["a", "b", "c"], before_schema=True))
+			list(migration.run_stage(pool, ["a", "b", "c"], before_schema=False))
+		batches = [call.args[1] for call in pool.imap_unordered.call_args_list]
+		self.assertEqual(batches, [["a"], ["b", "c"], ["a", "b", "c"]])
+
+	def test_an_app_doctype_with_no_file_is_an_orphan(self):
+		rows = [frappe._dict(name="User", module="Core"), frappe._dict(name="Gone Doctype", module="Core")]
+		with patch("frappe.model.sync.frappe.get_all", return_value=rows):
+			doctypes = get_app_doctypes("frappe")
+		self.assertEqual(
+			{doctype.name: doctype.has_file for doctype in doctypes}, {"User": True, "Gone Doctype": False}
+		)
 
 	def test_one_look_at_the_queues_finds_each_given_site_with_a_job(self):
 		queue = MagicMock()
