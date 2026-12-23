@@ -6,7 +6,9 @@ import frappe.defaults
 from frappe import _
 from frappe.model import no_value_fields
 from frappe.model.document import Document
-from frappe.utils import cint, today
+from frappe.utils import cint, today, validate_time_zone
+
+MAX_SUBMISSION_QUEUE_TIMEOUT = 3600
 
 
 class SystemSettings(Document):
@@ -18,8 +20,10 @@ class SystemSettings(Document):
 	from typing import TYPE_CHECKING
 
 	if TYPE_CHECKING:
+		from frappe.core.doctype.mcp_access_role.mcp_access_role import MCPAccessRole
 		from frappe.types import DF
 
+		additional_mcp_roles: DF.TableMultiSelect[MCPAccessRole]
 		agent_instructions: DF.LongText | None
 		allow_clearing_link_fields: DF.Check
 		allow_consecutive_login_attempts: DF.Int
@@ -28,6 +32,7 @@ class SystemSettings(Document):
 		allow_login_after_fail: DF.Int
 		allow_login_using_mobile_number: DF.Check
 		allow_login_using_user_name: DF.Check
+		allow_multiple_accounts: DF.Check
 		allowed_doctypes_for_guest_uploads: DF.SmallText | None
 		allowed_file_extensions: DF.SmallText | None
 		app_name: DF.Data | None
@@ -51,6 +56,7 @@ class SystemSettings(Document):
 		disable_standard_email_footer: DF.Check
 		disable_system_update_notification: DF.Check
 		disable_user_pass_login: DF.Check
+		disallow_email_change: DF.Check
 		document_share_key_expiry: DF.Int
 		dormant_days: DF.Int
 		email_footer_address: DF.SmallText | None
@@ -79,6 +85,7 @@ class SystemSettings(Document):
 		login_with_email_link: DF.Check
 		login_with_email_link_expiry: DF.Int
 		logout_on_password_reset: DF.Check
+		max_accounts_per_browser: DF.Int
 		max_auto_email_report_per_user: DF.Int
 		max_file_size: DF.Int
 		max_report_rows: DF.Int
@@ -112,6 +119,7 @@ class SystemSettings(Document):
 		show_external_link_warning: DF.Literal["Never", "Ask", "Always"]
 		store_attached_pdf_document: DF.Check
 		strip_exif_metadata_from_uploaded_images: DF.Check
+		submission_queue_timeout: DF.Int
 		sync_in_batch: DF.Check
 		sync_timeout: DF.Int
 		time_format: DF.Literal["HH:mm:ss", "HH:mm"]
@@ -132,6 +140,9 @@ class SystemSettings(Document):
 		elif not enable_password_policy:
 			self.minimum_password_score = ""
 
+		if self.time_zone and self.has_value_changed("time_zone"):
+			validate_time_zone(self.time_zone)
+
 		if self.session_expiry:
 			parts = self.session_expiry.split(":")
 			if len(parts) != 2 or not (cint(parts[0]) or cint(parts[1])):
@@ -147,9 +158,10 @@ class SystemSettings(Document):
 							)
 						)
 				toggle_two_factor_auth(True, roles=["All"])
-			else:
-				self.bypass_2fa_for_retricted_ip_users = 0
-				self.bypass_restrict_ip_check_if_2fa_enabled = 0
+
+		if not self.enable_two_factor_auth:
+			self.bypass_2fa_for_retricted_ip_users = 0
+			self.bypass_restrict_ip_check_if_2fa_enabled = 0
 
 		frappe.flags.update_last_reset_password_date = False
 		if self.force_user_to_reset_password and not cint(
@@ -161,6 +173,7 @@ class SystemSettings(Document):
 		self.validate_backup_limit()
 		self.validate_file_extensions()
 		self.validate_otp_sms_template()
+		self.validate_max_accounts_per_browser()
 
 		if not self.link_field_results_limit:
 			self.link_field_results_limit = 10
@@ -172,6 +185,7 @@ class SystemSettings(Document):
 				_("{0} can not be more than {1}").format(label, 50), alert=True, indicator="yellow"
 			)
 		self.validate_snapshot_reports()
+		self.validate_submission_queue_timeout()
 
 	def validate_otp_sms_template(self):
 		if not self.enable_two_factor_auth or self.two_factor_method != "SMS" or not self.otp_sms_template:
@@ -182,6 +196,15 @@ class SystemSettings(Document):
 				_("OTP SMS Template must contain <code>{0}</code> placeholder to insert the OTP.").format(
 					"{{otp}}"
 				)
+			)
+
+	def validate_max_accounts_per_browser(self):
+		if self.allow_multiple_accounts and cint(self.max_accounts_per_browser) < 2:
+			frappe.throw(
+				_("{0} must be at least 2.").format(
+					self.meta.get_translated_label("max_accounts_per_browser")
+				),
+				title=_("Invalid Value"),
 			)
 
 	def validate_user_pass_login(self):
@@ -235,6 +258,14 @@ class SystemSettings(Document):
 		):
 			snapshot_report_scheduler(self.enable_snapshot_reports, self.frequency)
 
+	def validate_submission_queue_timeout(self):
+		if cint(self.submission_queue_timeout) > MAX_SUBMISSION_QUEUE_TIMEOUT:
+			label = self.meta.get_translated_label("submission_queue_timeout")
+			frappe.throw(
+				_("{0} cannot be more than {1} seconds (1 hour)").format(label, MAX_SUBMISSION_QUEUE_TIMEOUT),
+				title=_("Invalid Submission Queue Timeout"),
+			)
+
 
 def update_last_reset_password_date():
 	frappe.db.sql(
@@ -247,7 +278,7 @@ def update_last_reset_password_date():
 	)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def load():
 	from frappe.utils.momentjs import get_all_timezones
 

@@ -52,7 +52,7 @@ pf.insert()
 | Value | Use it for |
 | --- | --- |
 | `PlutoPrint` | The default. Fast, no browser process. |
-| `chrome` | Formats that need scripts, CSS grid or a page range. Validation falls back to it when PlutoPrint cannot print a format. |
+| `chrome` | Formats that need scripts, CSS grid or a page range. Printing falls back to it when PlutoPrint cannot print a format; on save, a new format is switched to it and an existing one throws. |
 | `Typst` | Editor formats only, without HTML blocks. Allows Typst blocks. See [frappe/printing/typst_renderer.md](../../frappe/printing/typst_renderer.md). |
 
 A Typst block only prints with `Typst`, and saving fails otherwise. `validate_typst_renderer` names what blocks Typst.
@@ -75,6 +75,15 @@ frappe.get_doc({
 ```
 
 The template gets `doc`. Use `doc.get_formatted("fieldname")` for values so currency, dates and numbers follow the user's settings. `validate_template` checks the Jinja on save.
+
+`get_qr_code(value)` and `get_barcode(value, barcode_format="CODE128", show_text=True)` return an SVG data URI, or an empty string when the value cannot be encoded:
+
+```html
+{% set qr = get_qr_code(doc.name) %}
+{% if qr %}<img src="{{ qr }}" style="width: 30mm">{% endif %}
+```
+
+`barcode_format` is one of the `LINEAR_BARCODE_FORMATS` in `frappe/utils/print_format_generator.py`, or `QR`. Set a width: the QR SVG has none of its own. An app that defines a Jinja method with the same name replaces these, arguments included.
 
 ## Check your work
 

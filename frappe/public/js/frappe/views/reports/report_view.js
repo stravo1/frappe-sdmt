@@ -1,9 +1,6 @@
 /**
  * frappe.views.ReportView
  */
-import DataTable from "frappe-datatable";
-
-window.DataTable = DataTable;
 frappe.provide("frappe.views");
 
 frappe.views.ReportView = class ReportView extends frappe.views.ListView {
@@ -204,14 +201,28 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 	}
 
 	prepare_data(r) {
-		let data = r.message || {};
-		data = frappe.utils.dict(data.keys, data.values);
+		const data = this.get_rows(r);
+		const row_key = this.get_row_key();
+		const checked = this.datatable && new Set(this.get_checked_items().map(row_key));
 
 		if (this.start === 0) {
 			this.data = data;
 		} else {
 			this.data = this.data.concat(data);
 		}
+
+		// datatable tracks checked rows by index; remap them so new row order keeps the same rows
+		if (checked) {
+			this.datatable.rowmanager.checkMap = this.data.map((d) =>
+				d.name && checked.has(row_key(d)) ? 1 : 0
+			);
+		}
+	}
+
+	// a doc spans several rows when child table columns are shown
+	get_row_key() {
+		const cdts = this.get_unique_cdt_in_view();
+		return (d) => JSON.stringify([d.name, ...cdts.map((cdt) => d[`${cdt}:name`])]);
 	}
 
 	render(force) {
@@ -226,7 +237,7 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 		}
 
 		if (this.datatable && !force) {
-			this.datatable.refresh(this.get_data(this.data), this.columns);
+			this.refresh_datatable(this.columns);
 			return;
 		}
 		this.setup_datatable(this.data);
@@ -304,9 +315,20 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 		});
 	}
 
+	refresh_datatable(columns) {
+		frappe.utils.datatable.release_header(this.datatable);
+		this.datatable.refresh(this.get_data(this.data), columns);
+	}
+
+	destroy_datatable() {
+		frappe.utils.datatable.destroy(this.datatable);
+		this.datatable = null;
+	}
+
 	setup_datatable(values) {
+		this.destroy_datatable();
 		this.$datatable_wrapper.empty();
-		this.datatable = new DataTable(this.$datatable_wrapper[0], {
+		this.datatable = new frappe.DataTable(this.$datatable_wrapper[0], {
 			columns: this.columns,
 			data: this.get_data(values),
 			getEditor: this.get_editing_object.bind(this),
@@ -314,6 +336,7 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 			translations: frappe.utils.datatable.get_translations(),
 			checkboxColumn: true,
 			inlineFilters: true,
+			filterMode: "fuzzy",
 			noDataMessage: __("No matching entries in the current results"),
 			cellHeight: 35,
 			direction: frappe.utils.is_rtl() ? "rtl" : "ltr",
@@ -427,8 +450,8 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 	setup_inline_filter_observer() {
 		this.setup_inline_filter_help_icons();
 
-		this.$datatable_wrapper.on(
-			"keyup",
+		this.$datatable_wrapper.off("keyup.inline-filter").on(
+			"keyup.inline-filter",
 			".dt-filter",
 			frappe.utils.debounce(() => {
 				this.update_count_for_inline_filter();
@@ -702,7 +725,10 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 
 		return {
 			initValue: (value) => {
-				return control.set_value(value);
+				const set = control.set_value(value);
+				// as a press on an empty form field does
+				if (!value && control.combobox) control.combobox.open();
+				return set;
 			},
 			setValue: (value) => {
 				control.set_value(value);
@@ -742,7 +768,7 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 						const cell_at_index =
 							this.datatable.datamanager.rows[rowIndex]?.[colIndex];
 						if (cell_at_index?.name !== docname) {
-							this.datatable.refresh(this.get_data(this.data), this.columns);
+							this.refresh_datatable(this.columns);
 						}
 					})
 					.then(() => this.refresh_charts());
@@ -765,7 +791,7 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 						reject();
 					}
 				})
-				.fail(reject);
+				.catch(reject);
 		});
 	}
 
@@ -973,8 +999,7 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 		this.build_fields();
 		this.setup_columns();
 
-		if (this.datatable) this.datatable.destroy();
-		this.datatable = null;
+		this.destroy_datatable();
 		this.refresh();
 	}
 
@@ -1384,9 +1409,6 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 						content: status[0],
 						editable: false,
 					};
-				} else {
-					// no status values found
-					this.remove_column_from_datatable(col);
 				}
 			} else if (col.field in d) {
 				let rendered_value = d[col.field];
@@ -1631,7 +1653,7 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 					this.save_view_user_settings({
 						add_totals_row: this.add_totals_row,
 					});
-					this.datatable.refresh(this.get_data(this.data));
+					this.refresh_datatable();
 				},
 			},
 			{
@@ -1652,6 +1674,7 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 
 						total_data["name"] = __("Total");
 						total_data.is_total_row = true;
+						total_data._is_report_total = true;
 						rows_in_order.push(total_data);
 					}
 
@@ -1711,8 +1734,7 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 							this.build_fields();
 							this.setup_columns();
 
-							this.datatable.destroy();
-							this.datatable = null;
+							this.destroy_datatable();
 							this.refresh();
 
 							d.hide();
@@ -1753,7 +1775,12 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 					const selected_items = this.get_checked_items(true);
 
 					let extra_fields = [];
-					if (this.list_view_settings.disable_count) {
+					if (
+						this.list_view_settings.disable_count ||
+						(this.count_upper_bound &&
+							(this.total_count == this.count_upper_bound ||
+								this.total_count == null))
+					) {
 						extra_fields = [
 							{
 								fieldtype: "Check",
@@ -1865,7 +1892,8 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 									args,
 								});
 							} else {
-								open_url_post(frappe.request.url, args);
+								const { cmd, ...params } = args;
+								open_url_post(`/api/method/${cmd}`, params);
 							}
 
 							d.hide();
@@ -1929,8 +1957,8 @@ frappe.views.ReportView = class ReportView extends frappe.views.ListView {
 				label: __("User Permissions"),
 				action: () => {
 					const args = {
-						doctype: "Report",
-						name: this.report_name,
+						allow: "Report",
+						for_value: this.report_name,
 					};
 					frappe.set_route("List", "User Permission", args);
 				},

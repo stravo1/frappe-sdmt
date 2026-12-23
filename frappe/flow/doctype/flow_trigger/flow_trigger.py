@@ -11,6 +11,7 @@ from frappe.flow.utils.system_generated import (
 	block_insert,
 	block_rename,
 	block_slash_in_name,
+	validate_app,
 	validate_immutable,
 )
 from frappe.model.document import Document
@@ -28,7 +29,7 @@ class FlowTrigger(Document):
 		from frappe.types import DF
 
 		agent: DF.Link
-		app: DF.Data | None
+		app: DF.Autocomplete | None
 		condition: DF.Code | None
 		cron_expression: DF.Data | None
 		doc_event: DF.Literal[None, "after_insert", "on_update", "on_submit", "on_cancel", "on_trash"]
@@ -51,9 +52,11 @@ class FlowTrigger(Document):
 
 	def validate(self):
 		block_slash_in_name(self)
+		validate_app(self)
 		validate_immutable(
 			self,
 			(
+				"app",
 				"agent",
 				"event",
 				"target_doctype",
@@ -78,6 +81,11 @@ class FlowTrigger(Document):
 		clear_trigger_cache()
 
 	def _validate_run_as(self):
+		# only System Managers may run a trigger as someone else
+		if "System Manager" not in frappe.get_roles():
+			if self.run_as and self.run_as != frappe.session.user:
+				frappe.throw(_("You can only run a trigger as yourself."), title=_("Invalid Run As"))
+			self.run_as = frappe.session.user
 		# checked only while on, so a trigger whose user is gone can still be switched off
 		if not self.enabled:
 			return
@@ -92,6 +100,13 @@ class FlowTrigger(Document):
 		if not frappe.has_permission("Flow Agent", "read", self.agent, user=account):
 			frappe.throw(
 				_("{0} cannot use agent {1}.").format(account, self.agent),
+				title=_("Invalid Run As"),
+			)
+		if self.event == "DocType Event" and not frappe.has_permission(
+			self.target_doctype, "read", user=account
+		):
+			frappe.throw(
+				_("{0} cannot read {1}.").format(account, _(self.target_doctype)),
 				title=_("Invalid Run As"),
 			)
 

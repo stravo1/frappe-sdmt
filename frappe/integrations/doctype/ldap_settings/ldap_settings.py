@@ -19,7 +19,9 @@ from ldap3.utils.hashed import hashed
 import frappe
 from frappe import _, safe_encode
 from frappe.model.document import Document
+from frappe.rate_limiter import rate_limit
 from frappe.twofactor import authenticate_for_2factor, confirm_otp_token, should_run_2fa
+from frappe.utils import get_user_by_email
 
 if TYPE_CHECKING:
 	from frappe.core.doctype.user.user import User
@@ -69,6 +71,12 @@ class LDAPSettings(Document):
 
 	def validate(self):
 		self.default_user_type = self.default_user_type or "Website User"
+
+		if self.default_user_type == "System User" and not self.default_role:
+			frappe.throw(
+				_("{0} is required").format(frappe.bold(_(self.meta.get_label("default_role")))),
+				frappe.MandatoryError,
+			)
 
 		if not self.enabled:
 			return
@@ -134,7 +142,7 @@ class LDAPSettings(Document):
 					)
 				)
 
-	def connect_to_ldap(self, base_dn, password, read_only=True) -> ldap3.Connection:
+	def connect_to_ldap(self, base_dn, password, read_only=True, timeout=None) -> ldap3.Connection:
 		try:
 			if self.require_trusted_certificate == "Yes":
 				tls_configuration = ldap3.Tls(validate=ssl.CERT_REQUIRED, version=ssl.PROTOCOL_TLS_CLIENT)
@@ -148,7 +156,7 @@ class LDAPSettings(Document):
 			if self.local_ca_certs_file:
 				tls_configuration.ca_certs_file = self.local_ca_certs_file
 
-			server = ldap3.Server(host=self.ldap_server_url, tls=tls_configuration)
+			server = ldap3.Server(host=self.ldap_server_url, tls=tls_configuration, connect_timeout=timeout)
 			bind_type = AUTO_BIND_TLS_BEFORE_BIND if self.ssl_tls_mode == "StartTLS" else True
 
 			return ldap3.Connection(
@@ -158,6 +166,7 @@ class LDAPSettings(Document):
 				auto_bind=bind_type,
 				read_only=read_only,
 				raise_exceptions=True,
+				receive_timeout=timeout,
 			)
 
 		except ImportError:
@@ -210,8 +219,8 @@ class LDAPSettings(Document):
 		user: User = None
 		role: str = None
 
-		if frappe.db.exists("User", user_data["email"]):
-			user = frappe.get_doc("User", user_data["email"])
+		if user_id := get_user_by_email(user_data["email"]):
+			user = frappe.get_doc("User", user_id)
 			LDAPSettings.update_user_fields(user=user, user_data=user_data)
 		elif not self.do_not_create_new_user:
 			doc = user_data | {
@@ -355,10 +364,10 @@ class LDAPSettings(Document):
 				hashed_password = hashed(HASHED_SALTED_SHA, safe_encode(password))
 				changes = {"userPassword": [(MODIFY_REPLACE, [hashed_password])]}
 				if conn.modify(entry_dn, changes=changes):
-					if logout_sessions:
+					if logout_sessions and (user_id := get_user_by_email(user)):
 						from frappe.sessions import clear_sessions
 
-						clear_sessions(user=user, force=True)
+						clear_sessions(user=user_id, force=True)
 					frappe.msgprint(_("Password changed successfully."))
 				else:
 					frappe.throw(_("Failed to change password."))
@@ -367,19 +376,41 @@ class LDAPSettings(Document):
 		else:
 			frappe.throw(_("No LDAP User found for email: {0}").format(user))
 
+	def email_change_breaks_login(self, current_email: str, new_email: str) -> bool:
+		"""Whether a directory entry has `current_email` but not `new_email`, so LDAP login would
+		stop finding the user once their email changes to `new_email`."""
+		field = self.ldap_email_field
+		conn = self.connect_to_ldap(self.base_dn, self.get_password(raise_exception=False), timeout=5)
+		conn.search(
+			search_base=self.ldap_search_path_user,
+			search_filter=f"(|({field}={escape_filter_chars(current_email)})({field}={escape_filter_chars(new_email)}))",
+			attributes=[field],
+		)
+
+		for entry in conn.entries:
+			entry_emails = {email.strip().lower() for email in entry[field].values}
+			if current_email in entry_emails and new_email not in entry_emails:
+				return True
+
+		return False
+
 	def convert_ldap_entry_to_dict(self, user_entry: Entry):
 		# support multiple email values
 		email = user_entry[self.ldap_email_field].value
+		if not email:
+			frappe.throw(_("Your LDAP account has no email address. Please contact your LDAP administrator."))
 
 		if isinstance(email, list):
-			# check if any of the email in the list already exist
-			for e in email:
-				if frappe.db.exists("User", e):
-					email = e
-					break
-			else:
-				# if none of the email exist, use the first email
-				email = email[0]
+			# use the first email that already belongs to a user, else the first one
+			existing = frappe.get_all(
+				"User",
+				filters={
+					"email": ("in", [e.strip().lower() for e in email]),
+					"name": ("not in", frappe.STANDARD_USERS),
+				},
+				pluck="email",
+			)
+			email = next((e for e in email if e.strip().lower() in existing), email[0])
 
 		data = {
 			"username": user_entry[self.ldap_username_field].value,
@@ -403,7 +434,8 @@ class LDAPSettings(Document):
 		return data
 
 
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+@rate_limit(key="usr", limit=10, seconds=60)
 def login():
 	# LDAP LOGIN LOGIC
 	args = frappe.form_dict
@@ -424,7 +456,7 @@ def login():
 	frappe.db.commit()
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def reset_password(user: str, password: str, logout: int):
 	frappe.only_for("System Manager")
 

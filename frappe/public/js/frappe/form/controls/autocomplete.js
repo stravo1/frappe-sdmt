@@ -20,7 +20,9 @@ frappe.ui.form.ControlAutocomplete = class ControlAutoComplete extends frappe.ui
 		if (this.df.options) {
 			let options = this.df.options || [];
 			if (options == "Installed Applications") {
+				// no options until the apps load, so a value set before then is kept
 				this.load_installed_apps();
+				return;
 			}
 			this.set_data(options);
 		}
@@ -40,7 +42,9 @@ frappe.ui.form.ControlAutocomplete = class ControlAutoComplete extends frappe.ui
 	get_input_value() {
 		if (this.$input) {
 			const label = this.$input.val();
-			const item = this._data?.find((i) => i.label == label);
+			const item =
+				this._data?.find((i) => i.value == this.value && i.label == label) ||
+				this._data?.find((i) => i.label == label);
 			return item ? item.value : label;
 		}
 	}
@@ -265,6 +269,7 @@ frappe.ui.form.ControlAutocomplete = class ControlAutoComplete extends frappe.ui
 		const me = this;
 		await frappe.call({
 			method: "frappe.desk.desktop.get_installed_apps",
+			type: "GET",
 			callback: function (r) {
 				if (r.message) {
 					me.set_data(r.message);

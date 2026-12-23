@@ -59,6 +59,16 @@ test.describe("Control Autocomplete", () => {
 		});
 	});
 
+	test("keeps a list filter on an app when the page opens with it", async ({ page, desk }) => {
+		await page.goto("/desk/flow-skill?app=frappe");
+		await desk.ready();
+		await page.waitForFunction(() => window.cur_list?.data?.length);
+		expect(await page.evaluate(() => window.cur_list.filter_area.get())).toEqual([
+			["Flow Skill", "app", "=", "frappe"],
+		]);
+		expect(page.url()).toContain("app=frappe");
+	});
+
 	test("should keep typed text when the window loses focus", async ({ page, desk }) => {
 		const fieldname = "autocomplete_3";
 		await get_dialog_with_autocomplete(page, desk, fieldname, ["Option 1", "Option 2"]);
@@ -75,6 +85,19 @@ test.describe("Control Autocomplete", () => {
 		});
 
 		await expect(input).toHaveValue("Opt");
+	});
+
+	test("should keep the set value when options share a label", async ({ page, desk }) => {
+		const fieldname = "autocomplete_4";
+		const dialog = await get_dialog_with_autocomplete(page, desk, fieldname, [
+			{ label: "Option 1", value: "option_1" },
+			{ label: "Option 1", value: "option_1_copy" },
+		]);
+		const value = await dialog.evaluate(async (d, fieldname) => {
+			await d.set_value(fieldname, "option_1_copy");
+			return d.get_value(fieldname);
+		}, fieldname);
+		expect(value).toBe("option_1_copy");
 	});
 
 	test("passes the form to a get_query function", async ({ page, desk }) => {

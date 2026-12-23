@@ -228,7 +228,7 @@ import Filters from "@/components/Filters.vue"
 import Grid from "@/components/Grid.vue"
 
 import type { DocTypeField, SelectOption } from "@/types"
-import type { ResourceType, Resource } from "@/types/Studio/StudioResource"
+import type { ResourceType, Resource } from "@/runtime/types/Studio/StudioResource"
 import { getParamsArray, isObjectEmpty } from "@/utils/helpers"
 import { useStudioCompletions } from "@/utils/completions/useStudioCompletions"
 import type { CompletionContext } from "@codemirror/autocomplete"
@@ -263,7 +263,7 @@ const emptyResource: Resource = {
 	auto: true,
 }
 
-const newResource = ref<Resource>({ ...emptyResource })
+const newResource = ref<Resource>(structuredClone(emptyResource))
 
 // doctype metadata
 const filterFields = ref<DocTypeField[]>([])
@@ -339,7 +339,7 @@ watch(
 		if (props.resource?.resource_id) {
 			newResource.value = await getResourceToEdit()
 		} else {
-			newResource.value = { ...emptyResource }
+			newResource.value = structuredClone(emptyResource)
 		}
 	},
 	{ immediate: true },
@@ -447,7 +447,7 @@ function isEmpty(value: unknown) {
 }
 
 function reset() {
-	newResource.value = { ...emptyResource }
+	newResource.value = structuredClone(emptyResource)
 	errorMessage.value = ""
 }
 </script>

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import frappe
 from frappe import _
+from frappe.auth import set_agent
 from frappe.flow.daemon.client import DaemonClient, DaemonError
 from frappe.flow.lib.session import call_on_complete, sync_with_retry
 from frappe.flow.lib.tool import Pending, ToolContext
@@ -25,7 +26,7 @@ JOB_TIMEOUT = 1500  # seconds a background tool may run, unless flow_background_
 DELIVERY_RETRY_DELAYS = (0, 1, 5)  # seconds before each try to post a result
 
 
-@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["POST"], rate_limit=None)  # nosemgrep: guest-whitelisted-method
 def callback(callback_type: str, **payload) -> dict:
 	"""Authenticate once, then hand the payload to its focused callback."""
 	_authenticate()
@@ -59,8 +60,9 @@ def tool_callback(
 		return _error(_("{0} is not a sub-agent of {1}.").format(agent, session.agent))
 	if not frappe.db.get_value("User", session.owner, "enabled"):
 		return _error(_("The session's owner is disabled."))
-	user = frappe.session.user
+	user, lang = frappe.session.user, frappe.local.lang
 	frappe.set_user(session.owner)  # tools run with the owner's permissions; nosemgrep: frappe-setuser
+	frappe.set_user_lang(session.owner)
 	try:
 		return _dispatch(session_id, agent, tool, args or {}, mode, result_token)
 	except Exception as exc:
@@ -69,6 +71,7 @@ def tool_callback(
 		return _error(str(exc).strip() or type(exc).__name__)
 	finally:
 		frappe.set_user(user)  # nosemgrep: frappe-setuser
+		frappe.local.lang = lang
 
 
 def run_ended_callback(session_id: str, terminal_seq: int) -> dict:
@@ -111,6 +114,7 @@ def _dispatch(
 	agent_doc = frappe.get_doc("Flow Agent", agent)
 	if not agent_doc.enabled:
 		return _error(_("The session's agent is disabled."))
+	set_agent(agent_doc.title, "Flow", "Flow Session", session_id)
 	tools = agent_doc.client_tools(session_id)
 	tool = next((tool for tool in tools if tool.name == name), None)
 	if tool is None:
@@ -211,6 +215,10 @@ def confirm_title(name: str, args: dict) -> str:
 		return _count("Update 1 {0} record", "Update {0} {1} records", args.get("names"), doctype)
 	if name == "delete" and doctype:
 		return _count("Delete 1 {0} record", "Delete {0} {1} records", args.get("names"), doctype)
+	if name == "call_api" and isinstance(args.get("method"), str):
+		from frappe.flow.tools.builtins import function_title
+
+		return function_title(args["method"])
 	if name == "run_action" and action:
 		from frappe.flow.tools.builtins import function_title, is_function_path
 
@@ -219,8 +227,8 @@ def confirm_title(name: str, args: dict) -> str:
 		target = f"{_list_count_or_one(args.get('names'))} {doctype}" if doctype else _("records")
 		return _('Run "{0}" on {1}').format(_humanize(action), target)
 	if name == "request_secret" and doctype and frappe.db.exists("DocType", doctype):
-		label = frappe.get_meta(doctype).get_label(args.get("fieldname"))
-		return _("Enter {0} for {1} {2}").format(_(label), _(doctype), args.get("name"))
+		label = frappe.get_meta(doctype).get_translated_label(args.get("fieldname"))
+		return _("Enter {0} for {1} {2}").format(label, _(doctype), args.get("name"))
 	if name == "execute":
 		description = args.get("description")
 		return (description.strip() if isinstance(description, str) else "") or _("Run Python code")

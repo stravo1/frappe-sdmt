@@ -3,6 +3,7 @@
 
 import itertools
 import json
+import logging
 import random
 import re
 import string
@@ -31,8 +32,10 @@ from frappe.database.utils import (
 	get_doctype_sort_info,
 	get_query_type,
 	is_query_type,
+	redact_credentials,
 )
 from frappe.exceptions import DoesNotExistError, ImplicitCommitError
+from frappe.model.utils import is_single_doctype
 from frappe.monitor import TRACE_ID_PATTERN, get_trace_id
 from frappe.query_builder import Case
 from frappe.query_builder.functions import Count
@@ -57,8 +60,6 @@ if TYPE_CHECKING:
 	from MySQLdb.cursors import Cursor as MySQLdbCursor
 	from psycopg import Connection as PostgresConnection
 	from psycopg import Cursor as PostgresCursor
-	from pymysql.connections import Connection as MariadbConnection
-	from pymysql.cursors import Cursor as MariadbCursor
 
 ALLOWED_TYPES_FOR_VALUES = tuple | list | dict
 
@@ -67,6 +68,11 @@ INDEX_PATTERN = re.compile(r"\s*\([^)]+\)\s*")
 DROP_INDEX_PATTERN = re.compile(r"\s*DROP\s+INDEX\s", flags=re.IGNORECASE)
 SINGLE_WORD_PATTERN = re.compile(r'([`"]?)(tab([A-Z]\w+))\1')
 MULTI_WORD_PATTERN = re.compile(r'([`"])(tab([A-Z]\w+)( [A-Z]\w+)+)\1')
+BULK_INSERT_IGNORE_DUPLICATES = {
+	"mariadb": ("INSERT IGNORE", ""),
+	"sqlite": ("INSERT OR IGNORE", ""),
+	"postgres": ("INSERT", " ON CONFLICT DO NOTHING"),
+}
 
 # Query Types
 DDL_QUERY_TYPES = frozenset(("alter", "drop", "create", "truncate", "rename"))
@@ -98,7 +104,7 @@ class Database:
 	MAX_COLUMN_LENGTH = 64
 
 	OPTIONAL_COLUMNS = ("_user_tags", "_comments", "_assign", "_liked_by")
-	DEFAULT_SHORTCUTS = ("_Login", "__user", "_Full Name", "Today", "__today", "now", "Now")
+	DEFAULT_SHORTCUTS = ("_Login", "__user", "user_fullname", "_Full Name", "Today", "__today", "now", "Now")
 	STANDARD_VARCHAR_COLUMNS = ("name", "owner", "modified_by")
 	DEFAULT_COLUMNS = ("name", "creation", "modified", "modified_by", "owner", "docstatus", "idx")
 	CHILD_TABLE_COLUMNS = ("parent", "parenttype", "parentfield")
@@ -130,7 +136,9 @@ class Database:
 
 		self.value_cache = recursive_defaultdict()
 		self.logger = frappe.logger("database")
-		self.logger.setLevel("WARNING")
+		# setLevel clears the level cache of all loggers, even when the level does not change.
+		if self.logger.level != logging.WARNING:
+			self.logger.setLevel(logging.WARNING)
 
 		self.before_commit = CallbackManager()
 		self.after_commit = CallbackManager()
@@ -182,10 +190,8 @@ class Database:
 
 	def connect(self):
 		"""Connects to a database as set in `site_config.json`."""
-		self._conn: MySQLdbConnection | MariadbConnection | PostgresConnection | SQLiteConnection = (
-			self.get_connection()
-		)
-		self._cursor: MySQLdbCursor | MariadbCursor | PostgresCursor | SQLiteCursor = self._conn.cursor()
+		self._conn: MySQLdbConnection | PostgresConnection | SQLiteConnection = self.get_connection()
+		self._cursor: MySQLdbCursor | PostgresCursor | SQLiteCursor = self._conn.cursor()
 
 		try:
 			if execution_timeout := get_query_execution_timeout():
@@ -272,7 +278,7 @@ class Database:
 		:param pluck: Get the plucked field only.
 		:param explain: Print `EXPLAIN` in error log.
 		:param as_iterator: Returns iterator over results instead of fetching all results at once.
-		        This should be used with unbuffered cursor as default cursors used by pymysql and postgres
+		        This should be used with unbuffered cursor as default cursors used by mysqlclient and postgres
 		        buffer the results internally. See `Database.unbuffered_cursor`.
 		Examples:
 
@@ -450,23 +456,23 @@ class Database:
 		conf = frappe.local.conf
 
 		if conf.allow_tests and get_print_sql_flag():
-			_query = _query or str(mogrified_query)
+			_query = _query or redact_credentials(str(mogrified_query))
 			print(_query)
 
 		if debug:
-			_query = _query or str(mogrified_query)
+			_query = _query or redact_credentials(str(mogrified_query))
 			frappe.log(_query)
 
 		if conf.logging == 2:
-			_query = _query or str(mogrified_query)
+			_query = _query or redact_credentials(str(mogrified_query))
 			frappe.log(f"#### query\n{_query}\n####")
 
 		if query_type in DDL_QUERY_TYPES:
-			_query = _query or str(mogrified_query)
+			_query = _query or redact_credentials(str(mogrified_query))
 			self.logger.warning("DDL Query made to DB:\n" + _query)
 
 		if frappe.local.flags.in_migrate:
-			_query = _query or str(mogrified_query)
+			_query = _query or redact_credentials(str(mogrified_query))
 			self.log_touched_tables(_query, query_type)
 
 	def log_query(self, query: str, query_type: str, values: QueryValues = None, debug: bool = False) -> str:
@@ -698,8 +704,6 @@ class Database:
 		        # return last login of **User** `test@example.com`
 		        user = frappe.db.get_values("User", "test@example.com", "*")[0]
 		"""
-
-		from frappe.model.utils import is_single_doctype
 
 		out = None
 		if isinstance(fieldname, list):
@@ -1032,8 +1036,6 @@ class Database:
 		:param update_modified: default True. Set as false, if you don't want to update the timestamp.
 		:param debug: Print the query in the developer / js console.
 		"""
-		from frappe.model.utils import is_single_doctype
-
 		if dn is None or dt == dn:
 			if not is_single_doctype(dt):
 				return
@@ -1648,22 +1650,32 @@ class Database:
 		:param fields: list of fields
 		:params values: iterable of values
 		"""
-		table = self.qb.DocType(doctype)
-
-		query = self.qb.into(table).columns(fields)
-
-		if ignore_duplicates:
-			# Pypika does not have same api for ignoring duplicates. The dialect is read off
-			# this connection rather than `frappe.conf`, which only describes the site's
-			# primary database.
-			if self.db_type in ("mariadb", "sqlite"):
-				query = query.ignore()
-			elif self.db_type == "postgres":
-				query = query.on_conflict().do_nothing()
-
+		frappe.qb.validate_doctype(doctype)
+		options = {"_skip_sqlite_transpilation": True} if self.db_type == "sqlite" else {}
+		rows_per_query = self._get_bulk_insert_rows_per_query(len(fields), chunk_size)
 		value_iterator = iter(values)
-		while value_chunk := tuple(itertools.islice(value_iterator, chunk_size)):
-			self._run_query(query.insert(*value_chunk))
+		while value_chunk := tuple(itertools.islice(value_iterator, rows_per_query)):
+			query = self._get_bulk_insert_query(doctype, fields, len(value_chunk), ignore_duplicates)
+			self.sql(query, _flatten_bulk_insert_rows(doctype, fields, value_chunk), **options)
+
+	def _get_bulk_insert_rows_per_query(self, field_count, chunk_size):
+		max_parameters = self._get_max_query_parameters()
+		if not max_parameters:
+			return chunk_size
+		return min(chunk_size, max(1, max_parameters // field_count))
+
+	def _get_max_query_parameters(self) -> int | None:
+		return None
+
+	def _get_bulk_insert_query(self, doctype, fields, row_count, ignore_duplicates):
+		insert, conflict_handler = "INSERT", ""
+		if ignore_duplicates:
+			insert, conflict_handler = BULK_INSERT_IGNORE_DUPLICATES[self.db_type]
+
+		table = get_table_name(doctype, wrap_in_backticks=True)
+		columns = ", ".join("`{}`".format(field.replace("`", "``")) for field in fields)
+		row = "(" + ", ".join(["%s"] * len(fields)) + ")"
+		return f"{insert} INTO {table} ({columns}) VALUES {', '.join([row] * row_count)}{conflict_handler}"
 
 	def advisory_lock(self, key, *, timeout=10):
 		"""Hold a session-level advisory lock for the duration of the `with` block. Postgres uses
@@ -1730,6 +1742,14 @@ class Database:
 			)
 			.run(as_dict=1, pluck="routine_name")
 		)
+
+
+def _flatten_bulk_insert_rows(doctype: str, fields: list[str], rows: Sequence[Sequence[Any]]) -> list[Any]:
+	if any(len(row) != len(fields) for row in rows):
+		raise ValueError(
+			f"Each row inserted into {doctype} must have {len(fields)} values, one for each field"
+		)
+	return [value for row in rows for value in row]
 
 
 @contextmanager

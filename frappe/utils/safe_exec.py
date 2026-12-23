@@ -6,7 +6,8 @@ import json
 import mimetypes
 import types
 from contextlib import contextmanager
-from functools import cache, lru_cache
+from copy import deepcopy
+from functools import cache, lru_cache, partial
 from itertools import chain
 from types import FunctionType, MethodType, ModuleType
 from typing import TYPE_CHECKING, Any
@@ -22,14 +23,18 @@ import frappe.integrations.utils
 import frappe.utils
 import frappe.utils.data
 from frappe import _
+from frappe.cell import is_multitenant
 from frappe.core.utils import html2text
 from frappe.frappeclient import FrappeClient
 from frappe.handler import execute_cmd
 from frappe.locale import get_date_format, get_number_format, get_time_format
+from frappe.model import OPTIONAL_FIELDS
+from frappe.model.base_document import BaseDocument
 from frappe.model.delete_doc import delete_doc
 from frappe.model.mapper import get_mapped_doc
 from frappe.model.rename_doc import rename_doc
 from frappe.modules import scrub
+from frappe.utils import cint
 from frappe.utils.background_jobs import enqueue, get_jobs
 from frappe.utils.caching import site_cache
 from frappe.utils.inplacevar import protected_inplacevar
@@ -48,8 +53,6 @@ ARGUMENT_NOT_SET = object()
 
 SAFE_EXEC_CONFIG_KEY = "server_script_enabled"
 SERVER_SCRIPT_FILE_PREFIX = "<serverscript>"
-
-RENDER_EXEC_CONFIG_KEY = "disable_render_safe_exec"
 
 
 class NamespaceDict(frappe._dict):
@@ -100,10 +103,6 @@ class FrappePrintCollector(PrintCollector):
 def is_safe_exec_enabled() -> bool:
 	# server scripts can only be enabled via common_site_config.json
 	return bool(frappe.get_common_site_config(cached=True).get(SAFE_EXEC_CONFIG_KEY))
-
-
-def is_render_exec_enabled() -> bool:
-	return not bool(frappe.get_common_site_config(cached=True).get(RENDER_EXEC_CONFIG_KEY, 0))
 
 
 def safe_exec(
@@ -158,8 +157,8 @@ def safe_eval(code, eval_globals=None, eval_locals=None):
 
 	_validate_safe_eval_syntax(code)
 
-	if not eval_globals:
-		eval_globals = {}
+	eval_globals = _remove_excluded_utils(eval_globals or {})
+	eval_locals = _remove_excluded_utils(eval_locals)
 
 	eval_globals["__builtins__"] = {}
 	eval_globals.update(WHITELISTED_SAFE_EVAL_GLOBALS)
@@ -167,6 +166,37 @@ def safe_eval(code, eval_globals=None, eval_locals=None):
 	assert eval_globals["__builtins__"] == {}, "safe_eval must run with empty __builtins__"
 
 	return eval(_compile_code(code, filename="<safe_eval>", mode="eval"), eval_globals, eval_locals)
+
+
+def expression_safe_globals():
+	utils = NamespaceDict(SAFE_DATA_UTILS)
+	utils.pop("map_trackers")
+	utils.pop("parse_and_map_trackers_from_url")
+	utils.pop("get_image_thumbnail_uri")
+	return NamespaceDict(frappe=NamespaceDict(utils=utils))
+
+
+def _remove_excluded_utils(namespace, depth=0):
+	if not issubclass(type(namespace), dict) or depth > 3:
+		return namespace
+
+	removed_keys, filtered_values = [], {}
+	for key, value in dict.items(namespace):
+		if id(value) in _EXCLUDED_EXPRESSION_UTIL_IDS:
+			removed_keys.append(key)
+		elif issubclass(type(value), dict):
+			filtered = _remove_excluded_utils(value, depth + 1)
+			if filtered is not value:
+				filtered_values[key] = filtered
+
+	if not removed_keys and not filtered_values:
+		return namespace
+
+	filtered_namespace = copy.copy(namespace)
+	for key in removed_keys:
+		dict.__delitem__(filtered_namespace, key)
+	dict.update(filtered_namespace, filtered_values)
+	return filtered_namespace
 
 
 def _validate_safe_eval_syntax(code):
@@ -402,6 +432,14 @@ def validate_request_address(ip: str):
 	except ValueError:
 		raise BlockedRequest(f"Could not parse address: {ip}")
 
+	if addr.version == 6:
+		if addr.is_site_local:
+			raise BlockedRequest("Requests to internal network addresses are not permitted")
+
+		# Python reports NAT64 and IPv4-compatible addresses as global; check the embedded IPv4
+		if addr in ipaddress.ip_network("64:ff9b::/96") or addr in ipaddress.ip_network("::/96"):
+			addr = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+
 	if not addr.is_global:
 		raise BlockedRequest("Requests to internal network addresses are not permitted")
 
@@ -479,6 +517,8 @@ def _get_ssrf_guarded_adapter_class():
 			if kwargs.get("proxies"):
 				raise BlockedRequest("Proxied requests are not permitted")
 			validate_request_url(request.url)
+			if kwargs.get("timeout") is None:
+				kwargs["timeout"] = SAFE_REQUEST_TIMEOUT
 			return super().send(request, **kwargs)
 
 	return SSRFGuardedAdapter
@@ -492,6 +532,16 @@ def get_safe_request_session():
 	# Env-configured proxies would send the request somewhere the guard can't see.
 	session.trust_env = False
 	return session
+
+
+class SafeFrappeClient(FrappeClient):
+	"""The sandbox's FrappeClient: every request, the login too, goes through the SSRF guard."""
+
+	def __init__(self, url, username=None, password=None, *args, **kwargs):
+		super().__init__(url, None, None, *args, **kwargs)
+		self.session = get_safe_request_session()
+		if username and password:
+			self._login(username, password)
 
 
 def make_safe_request(method: str, url: str, **kwargs):
@@ -521,6 +571,75 @@ def make_safe_delete_request(url: str, **kwargs):
 	return make_safe_request("DELETE", url, **kwargs)
 
 
+SANDBOX_MAIL_DAILY_LIMIT = 100
+SANDBOX_MAIL_ROLE = "Website Manager"
+
+
+def safe_sendmail(*args, **kwargs):
+	"""frappe.sendmail for sandbox code. On a cell site the tenant writes the scripts and the operator's
+	mail server sends the mail, so a script may only mail the site's own editors and form-notification
+	addresses, and at most `sandbox_mail_daily_limit` addresses a day."""
+	if is_multitenant():
+		arguments = inspect.signature(frappe.sendmail).bind(*args, **kwargs).arguments
+		addresses = [
+			address
+			for field in ("recipients", "cc", "bcc")
+			for address in _mail_addresses(arguments.get(field))
+		]
+		_check_sandbox_mail_recipients(addresses)
+		_count_sandbox_mail(len(addresses))
+	return frappe.sendmail(*args, **kwargs)
+
+
+def _mail_addresses(value) -> list[str]:
+	"""Each address as SMTP will read it: smtplib parses a recipient with email.utils.parseaddr."""
+	from email.utils import parseaddr
+
+	items = [value] if isinstance(value, str) else list(value or [])
+	return [parseaddr(email)[1].lower() for item in items for email in frappe.utils.split_emails(item)]
+
+
+def _check_sandbox_mail_recipients(addresses: list[str]):
+	allowed = get_sandbox_mail_recipients()
+	for address in addresses:
+		if address not in allowed:
+			frappe.throw(
+				_(
+					"Scripts on this site can only send email to its editors and form notification addresses, not {0}"
+				).format(frappe.bold(address or _("an unreadable address"))),
+				frappe.PermissionError,
+				title=_("Recipient Not Allowed"),
+			)
+
+
+def get_sandbox_mail_recipients() -> set[str]:
+	"""The site's enabled users with the Website Manager role, and the addresses in its
+	`form_notification_recipients` config."""
+	managers = frappe.get_all(
+		"Has Role", filters={"role": SANDBOX_MAIL_ROLE, "parenttype": "User"}, pluck="parent"
+	)
+	emails = frappe.get_all("User", filters={"name": ("in", managers), "enabled": 1}, pluck="email")
+	return {email.lower() for email in emails if email} | set(
+		_mail_addresses(frappe.conf.get("form_notification_recipients"))
+	)
+
+
+def _count_sandbox_mail(count: int):
+	limit = cint(frappe.conf.get("sandbox_mail_daily_limit", SANDBOX_MAIL_DAILY_LIMIT))
+	key = frappe.cache.make_key(f"sandbox_mail:{frappe.utils.nowdate()}")
+	frappe.cache.set(key, 0, ex=2 * 24 * 60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
+	if frappe.cache.incrby(key, count) > limit:
+		# a refused call does not use up the day's budget
+		frappe.cache.decrby(key, count)
+		frappe.throw(
+			_("Scripts on this site can send email to {0} addresses a day, and today's are used up").format(
+				limit
+			),
+			frappe.RateLimitExceededError,
+			title=_("Daily Email Limit Reached"),
+		)
+
+
 def render_safe_globals():
 	"""Safer subset of globals for rendering ops."""
 	datautils = frappe._dict()
@@ -535,6 +654,7 @@ def render_safe_globals():
 		number_format = NumberFormat.from_string("#,###.##")
 
 	datautils.update(SAFE_DATA_UTILS)
+	datautils.update(SAFE_USER_UTILS)
 
 	form_dict = getattr(frappe.local, "form_dict", frappe._dict())
 
@@ -681,7 +801,7 @@ def exec_safe_globals():
 	render_safe = render_safe_globals()
 	exec_safe = NamespaceDict(
 		run_script=run_script,
-		FrappeClient=FrappeClient,
+		FrappeClient=SafeFrappeClient,
 		get_visible_columns=get_visible_columns,
 		frappe=NamespaceDict(
 			call=call_whitelisted_function,
@@ -692,7 +812,7 @@ def exec_safe_globals():
 			get_mapped_doc=get_mapped_doc,
 			rename_doc=rename_doc,
 			delete_doc=delete_doc,
-			sendmail=frappe.sendmail,
+			sendmail=safe_sendmail,
 			get_print=frappe.get_print,
 			attach_print=frappe.attach_print,
 			# make_get_request is inherited from render_safe_globals; re-listing the same
@@ -875,32 +995,30 @@ def check_safe_sql_query(query: str, throw: bool = True) -> bool:
 	"""Check if SQL query is safe for running in restricted context.
 
 	Safe queries:
-	        1. Read only 'select' or 'explain' queries
+	        1. Read only 'select' or 'explain' (without analyze) queries
+	        2. That do not read __Auth (password hashes and encrypted secrets)
 	"""
 
 	query = query.strip().lower()
 	whitelisted_statements = ("select", "explain")
 
 	# match the keyword alone: comments and executable comments can separate it from INTO
-	if re.search(r"outfile|dumpfile", query):
-		if throw:
-			frappe.throw(
-				_("Read-Only queries are allowed"),
-				title=_("Unsafe SQL query"),
-				exc=frappe.PermissionError,
-			)
-		return False
+	if re.search(r"outfile|dumpfile", query) or not query.startswith(whitelisted_statements):
+		return _reject_sql_query(_("Read-Only queries are allowed"), throw)
 
-	if query.startswith(whitelisted_statements):
-		return True
+	# postgres runs the statement that EXPLAIN ANALYZE explains
+	if query.startswith("explain") and re.search(r"analy[sz]e", query):
+		return _reject_sql_query(_("Read-Only queries are allowed"), throw)
 
+	if "__auth" in query:
+		return _reject_sql_query(_("Reading passwords is not allowed"), throw)
+
+	return True
+
+
+def _reject_sql_query(message: str, throw: bool) -> bool:
 	if throw:
-		frappe.throw(
-			_("Read-Only queries are allowed"),
-			title=_("Unsafe SQL query"),
-			exc=frappe.PermissionError,
-		)
-
+		frappe.throw(message, title=_("Unsafe SQL query"), exc=frappe.PermissionError)
 	return False
 
 
@@ -911,6 +1029,17 @@ def _getitem(obj, key):
 		raise SyntaxError("Key starts with _")
 	return obj[key]
 
+
+EXCLUDED_EXPRESSION_UTILS = (
+	frappe.utils.data.map_trackers,
+	frappe.utils.data.parse_and_map_trackers_from_url,
+	frappe.utils.data.get_image_thumbnail_uri,
+)
+_EXCLUDED_EXPRESSION_UTIL_IDS = frozenset(id(function) for function in EXCLUDED_EXPRESSION_UTILS)
+
+EXPRESSION_DOCUMENT_METHODS = frozenset(
+	{"get", "get_doc_before_save", "get_formatted", "has_value_changed", "is_new"}
+)
 
 UNSAFE_ATTRIBUTES = {
 	# Generator Attributes
@@ -940,6 +1069,48 @@ UNSAFE_ATTRIBUTES = {
 	"f_trace",
 }
 
+# Methods that hand out a secret: a decrypted Password field, or a value from site config. Script
+# authors on a cell site are tenants, and the site config and some of the site's credentials are the
+# operator's. Found by searching frappe, builder and frappe_page for such methods; Server Scripts read
+# their secrets as frappe.env instead.
+SECRET_ATTRIBUTES = {
+	# Password fields, decrypted with no permission check
+	"get_password",
+	"_get_password",
+	"get_decrypted_password",
+	"decrypt",
+	"encrypt",
+	# site config
+	"conf",
+	"get_conf",
+	"get_site_config",
+	"get_common_site_config",
+	# Builder AI Provider: its API key, from site config for the Frappe provider
+	"resolved_key",
+	# Email Account and Email Queue: SMTP and IMAP credentials, from site config when no account is set up
+	"get_account_details_from_site_config",
+	"find_from_config",
+	"find_outgoing",
+	"find_default_outgoing",
+	"get_email_account",
+	"sendmail_config",
+	"get_smtp_server",
+	"get_incoming_server",
+	"get_frappe_mail_client",
+	# OAuth tokens and client secrets: Connected App, Token Cache, Email Account
+	"get_access_token",
+	"get_auth_header",
+	"get_json",
+	"get_oauth2_session",
+	"get_backend_app_token",
+	# Flow Session: the model's API key and the flow server secret
+	"server_config",
+}
+UNSAFE_ATTRIBUTES |= SECRET_ATTRIBUTES
+
+# Document methods that call another of its methods by name, so that name must pass the guard too
+DISPATCH_ATTRIBUTES = frozenset({"run_method", "run_trigger", "queue_action"})
+
 
 def _getattr_for_safe_exec(object, name, default=None):
 	# guard function for RestrictedPython
@@ -952,7 +1123,7 @@ def _getattr_for_safe_exec(object, name, default=None):
 	if isinstance(ret, types.ModuleType | types.CodeType | types.TracebackType | types.FrameType):
 		raise SyntaxError(f"Reading {type(ret)} is not allowed")
 
-	return ret
+	return _guard_dispatch(object, name, ret)
 
 
 def _get_attr_for_eval(object, name, default=ARGUMENT_NOT_SET):
@@ -960,18 +1131,78 @@ def _get_attr_for_eval(object, name, default=ARGUMENT_NOT_SET):
 
 	# Use vanilla getattr to raise correct attribute error. Safe exec has been supressing attribute
 	# error which is bad for DX/UX in general.
-	return getattr(object, name) if default is ARGUMENT_NOT_SET else getattr(object, name, default)
+	value = getattr(object, name) if default is ARGUMENT_NOT_SET else getattr(object, name, default)
+	if isinstance(object, BaseDocument):
+		# refuses every method outside EXPRESSION_DOCUMENT_METHODS, so also _guard_dispatch's DISPATCH_ATTRIBUTES
+		_validate_document_attribute(name, value)
+		if name == "get":
+			return partial(_get_document_field, object)
+		return _copy_if_container(value)
+	return value
+
+
+def _get_document_field(doc, fieldname, *args, **kwargs):
+	value = doc.get(fieldname, *args, **kwargs)
+	if isinstance(fieldname, str) and fieldname not in OPTIONAL_FIELDS:
+		_validate_attribute_read(doc, fieldname)
+		_validate_document_attribute(fieldname, value)
+	return _copy_if_container(value)
+
+
+def _copy_if_container(value):
+	if isinstance(value, list):
+		return [item if isinstance(item, BaseDocument) else deepcopy(item) for item in value]
+	if isinstance(value, dict):
+		return deepcopy(value)
+	return value
+
+
+def _validate_document_attribute(name, value):
+	if name == "flags" or (callable(value) and name not in EXPRESSION_DOCUMENT_METHODS):
+		raise frappe.DocumentAccessNotAllowedError(
+			_("Expressions cannot use {0} of a document").format(frappe.bold(name))
+		)
 
 
 def _validate_attribute_read(object, name):
+	if isinstance(name, str) and (name in SECRET_ATTRIBUTES):
+		raise frappe.PermissionError(f"{name} hands out a secret, which scripts cannot read")
+
 	if isinstance(name, str) and (name in UNSAFE_ATTRIBUTES):
 		raise SyntaxError(f"{name} is an unsafe attribute")
 
 	if isinstance(object, types.ModuleType | types.CodeType | types.TracebackType | types.FrameType):
 		raise SyntaxError(f"Reading {object} attributes is not allowed")
 
+	if isinstance(object, _get_transport_types()):
+		raise SyntaxError(f"Reading {type(object).__name__} attributes is not allowed")
+
 	if name.startswith("_"):
 		raise AttributeError(f'"{name}" is an invalid attribute name because it starts with "_"')
+
+
+@cache
+def _get_transport_types() -> tuple[type, ...]:
+	"""Objects that open connections. Through one, sandbox code could go around the SSRF guard: an
+	adapter's proxy_manager_for opens connections in pools without the guard. A script reaches them
+	as FrappeClient's session, or an HTTP error's response.connection."""
+	from requests import Session
+	from requests.adapters import BaseAdapter
+	from urllib3 import PoolManager
+	from urllib3.connectionpool import ConnectionPool
+
+	return (Session, BaseAdapter, PoolManager, ConnectionPool)
+
+
+def _guard_dispatch(object, name, value):
+	if name not in DISPATCH_ATTRIBUTES or not isinstance(object, BaseDocument):
+		return value
+
+	def dispatch(method, *args, **kwargs):
+		_validate_attribute_read(object, method)
+		return value(method, *args, **kwargs)
+
+	return dispatch
 
 
 def _write(obj):
@@ -1129,6 +1360,19 @@ SAFE_DATA_UTILS = {key: frappe.utils.data.__dict__[key] for key in VALID_UTILS}
 assert SAFE_DATA_UTILS.keys() == set(VALID_UTILS), (
 	"every whitelisted util name must resolve to a frappe.utils.data attribute"
 )
+
+SAFE_USER_UTILS = {
+	key: getattr(frappe.utils, key)
+	for key in (
+		"get_fullname",
+		"get_email_address",
+		"get_email_addresses",
+		"get_formatted_email",
+		"get_user_display_id",
+		"get_user_by_email",
+		"get_mail_sender",
+	)
+}
 
 
 WHITELISTED_SAFE_EVAL_GLOBALS = {

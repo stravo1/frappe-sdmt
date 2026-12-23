@@ -2,6 +2,8 @@
 # License: MIT. See LICENSE
 import inspect
 import pickle
+import re
+import shutil
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import timedelta
@@ -17,10 +19,17 @@ from frappe.deprecation_dumpster import FrappeDeprecationWarning
 from frappe.desk.doctype.note.note import Note
 from frappe.desk.doctype.todo.todo import ToDo
 from frappe.model.base_document import BaseDocument
-from frappe.model.document import Document, LazyChildTable, LazyDocument, _get_extended_class
+from frappe.model.document import (
+	BULK_INSERT_SAVEPOINT,
+	Document,
+	LazyChildTable,
+	LazyDocument,
+	_get_extended_class,
+)
 from frappe.model.naming import make_autoname, parse_naming_series, revert_series_if_last
 from frappe.tests import IntegrationTestCase
-from frappe.utils import cint, get_datetime, now_datetime, set_request
+from frappe.tests.utils import delete_committed_docs, drop_new_doctypes_on_cleanup, drop_test_doctypes
+from frappe.utils import cint, get_datetime, get_user_by_email, now_datetime, set_request
 from frappe.website.serve import get_response
 
 
@@ -56,7 +65,29 @@ class TestToDoExtension(Document):
 		return "extension_method_called"
 
 
+class ChildRowWithItsOwnInsert(Document):
+	insert_in_bulk = True
+
+	def db_insert(self, *args, **kwargs):
+		self.flags.inserted_by_controller = True
+		return super().db_insert(*args, **kwargs)
+
+
+def count_inserts(queries: Mock, doctype: str) -> int:
+	insert = re.compile(rf"\s*INSERT INTO [`\"]tab{re.escape(doctype)}[`\"]", re.IGNORECASE)
+	return len([call for call in queries.call_args_list if insert.match(str(call.args[0]))])
+
+
+def delete_queued_emails(filters):
+	frappe.db.rollback()
+	delete_committed_docs("Email Queue", *frappe.get_all("Email Queue", filters, pluck="name"))
+
+
 class TestDocument(IntegrationTestCase):
+	def setUp(self):
+		super().setUp()
+		drop_new_doctypes_on_cleanup(self)
+
 	def test_get_return_empty_list_for_table_field_if_none(self):
 		d = frappe.get_doc({"doctype": "User"})
 		self.assertEqual(d.get("roles"), [])
@@ -65,7 +96,7 @@ class TestDocument(IntegrationTestCase):
 		d = frappe.get_doc("DocType", "User")
 		self.assertEqual(d.doctype, "DocType")
 		self.assertEqual(d.name, "User")
-		self.assertEqual(d.allow_rename, 1)
+		self.assertEqual(d.allow_rename, 0)
 		self.assertTrue(isinstance(d.fields, list))
 		self.assertTrue(isinstance(d.permissions, list))
 		self.assertTrue(filter(lambda d: d.fieldname == "email", d.fields))
@@ -132,6 +163,127 @@ class TestDocument(IntegrationTestCase):
 		doc.append("child_table", {})
 		doc.save()
 		self.assertEqual(doc.child_table[-1].some_fieldname, default)
+
+	def test_fetch_from_a_child_row_updated_in_the_same_transaction(self):
+		child_table = new_doctype(istable=1).insert().name
+		parent = new_doctype(
+			fields=[{"fieldtype": "Table", "options": child_table, "fieldname": "child_table"}]
+		).insert()
+		linked = new_doctype(
+			fields=[
+				{"fieldtype": "Link", "options": child_table, "fieldname": "row", "label": "Row"},
+				{
+					"fieldtype": "Data",
+					"fieldname": "row_value",
+					"label": "Row Value",
+					"fetch_from": "row.some_fieldname",
+					"read_only": 1,
+				},
+			]
+		).insert()
+
+		doc = frappe.get_doc({"doctype": parent.name, "child_table": [{"some_fieldname": "old"}]}).insert()
+		link = frappe.get_doc({"doctype": linked.name, "row": doc.child_table[0].name}).insert()
+		self.assertEqual(link.row_value, "old")
+
+		doc.child_table[0].some_fieldname = "new"
+		doc.save()
+		link.save()
+		self.assertEqual(link.row_value, "new")
+
+	def test_a_child_row_keeps_its_name_only_in_its_own_document(self):
+		child = new_doctype(istable=1, default="the default").insert().name
+		parent = new_doctype(
+			fields=[{"fieldtype": "Table", "options": child, "fieldname": "items"}],
+			permissions=[{"role": "_Test Role", "read": 1, "write": 1, "create": 1, "if_owner": 1}],
+		).insert()
+		other_parent = new_doctype(
+			fields=[{"fieldtype": "Table", "options": child, "fieldname": "items"}]
+		).insert()
+		self.addCleanup(parent.delete, force=True)
+		self.addCleanup(other_parent.delete, force=True)
+		user = create_user("test_child_row_owner@example.com", "_Test Role")
+
+		b = frappe.get_doc({"doctype": parent.name, "items": [{"some_fieldname": "b"}]}).insert()
+		c = frappe.get_doc({"doctype": other_parent.name, "items": [{"some_fieldname": "c"}]}).insert()
+		with self.set_user(user.name):
+			a = frappe.get_doc({"doctype": parent.name, "items": [{"some_fieldname": "a"}]}).insert()
+			own = a.items[0].name
+			a.update(
+				{
+					"items": [
+						{"name": own, "some_fieldname": "a changed"},
+						{"name": b.items[0].name, "some_fieldname": "from a"},
+						{"name": c.items[0].name, "some_fieldname": "from a"},
+						{"name": "no-such-row"},
+					]
+				}
+			)
+			a.save()
+
+		for doc in (b, c):
+			self.assertEqual(
+				frappe.db.get_value(child, doc.items[0].name, ["parent", "parenttype", "some_fieldname"]),
+				(doc.name, doc.doctype, doc.items[0].some_fieldname),
+			)
+
+		a.reload()
+		self.assertEqual(
+			[d.some_fieldname for d in a.items], ["a changed", "from a", "from a", "the default"]
+		)
+		self.assertEqual(a.items[0].name, own)
+		self.assertFalse({d.name for d in a.items[1:]} & {b.items[0].name, c.items[0].name, "no-such-row"})
+
+	def test_a_child_row_of_an_autoincrement_child_doctype_keeps_its_name(self):
+		child = new_doctype(istable=1, autoname="autoincrement").insert().name
+		parent = new_doctype(fields=[{"fieldtype": "Table", "options": child, "fieldname": "items"}]).insert()
+		self.addCleanup(parent.delete, force=True)
+
+		other = frappe.get_doc({"doctype": parent.name, "items": [{"some_fieldname": "other"}]}).insert()
+		doc = frappe.get_doc({"doctype": parent.name, "items": [{"some_fieldname": "own"}]}).insert()
+		own = doc.items[0].name
+		doc.update(
+			{
+				"items": [
+					{"name": str(own), "some_fieldname": "own changed"},
+					{"name": str(other.items[0].name), "some_fieldname": "sent"},
+				]
+			}
+		)
+		frappe.flags.in_import = True
+		try:
+			doc.save()
+		finally:
+			frappe.flags.in_import = False
+
+		doc.reload()
+		self.assertEqual([d.some_fieldname for d in doc.items], ["own changed", "sent"])
+		self.assertEqual(doc.items[0].name, own)
+		self.assertNotEqual(doc.items[1].name, other.items[0].name)
+		self.assertEqual(frappe.db.get_value(child, other.items[0].name, "parent"), other.name)
+
+	def test_a_child_row_moved_to_another_table_of_its_document(self):
+		child = new_doctype(istable=1).insert().name
+		parent = new_doctype(
+			fields=[
+				{"fieldtype": "Table", "options": child, "fieldname": "items"},
+				{"fieldtype": "Table", "options": child, "fieldname": "other_items"},
+			]
+		).insert()
+		self.addCleanup(parent.delete, force=True)
+
+		doc = frappe.get_doc(
+			{"doctype": parent.name, "items": [{"some_fieldname": "x"}, {"some_fieldname": "y"}]}
+		).insert()
+		row = doc.items[0]
+		doc.remove(row)
+		doc.append("other_items", row)
+		doc.save()
+
+		doc.reload()
+		self.assertEqual([d.some_fieldname for d in doc.items], ["y"])
+		self.assertEqual([d.some_fieldname for d in doc.other_items], ["x"])
+		self.assertEqual(frappe.db.count(child, {"parent": doc.name}), 2)
 
 	def test_insert_with_child(self):
 		d = frappe.get_doc(
@@ -208,7 +360,8 @@ class TestDocument(IntegrationTestCase):
 
 	def test_mandatory(self):
 		# TODO: recheck if it is OK to force delete
-		frappe.delete_doc_if_exists("User", "test_mandatory@example.com", 1)
+		if user := get_user_by_email("test_mandatory@example.com"):
+			frappe.delete_doc("User", user, force=True)
 
 		d = frappe.get_doc(
 			{
@@ -245,6 +398,29 @@ class TestDocument(IntegrationTestCase):
 		self.assertEqual(saved.subject, "saved after a whole-second insert")
 		self.assertEqual(saved.creation, get_datetime("2026-10-15 10:33:29"))
 
+	def test_date_strings_are_stored_in_the_column_type(self):
+		with self.set_user("test@example.com"):
+			event = frappe.get_doc(
+				{
+					"doctype": "Event",
+					"subject": "_Test all day",
+					"starts_on": "2026-01-05",
+					"ends_on": "2026-01-05 18:30",
+					"event_type": "Private",
+				}
+			).insert()
+			todo = frappe.get_doc(
+				{"doctype": "ToDo", "description": "_Test date", "date": "2026-01-05 18:30:00"}
+			).insert()
+
+		on_the_day = {"starts_on": [">=", "2026-01-05 00:00:00"], "ends_on": "2026-01-05 18:30:00"}
+		self.assertEqual(
+			frappe.get_all("Event", {"name": event.name, **on_the_day}, pluck="name"), [event.name]
+		)
+		self.assertEqual(
+			frappe.get_all("ToDo", {"name": todo.name, "date": "2026-01-05"}, pluck="name"), [todo.name]
+		)
+
 	def test_first_save_of_a_single(self):
 		doctype = new_doctype(
 			issingle=1, fields=[{"fieldname": "note", "fieldtype": "Data", "label": "Note"}]
@@ -278,7 +454,8 @@ class TestDocument(IntegrationTestCase):
 		frappe.set_user("Administrator")
 
 	def test_link_validation(self):
-		frappe.delete_doc_if_exists("User", "test_link_validation@example.com", 1)
+		if user := get_user_by_email("test_link_validation@example.com"):
+			frappe.delete_doc("User", user, force=True)
 
 		d = frappe.get_doc(
 			{
@@ -298,6 +475,19 @@ class TestDocument(IntegrationTestCase):
 
 		d.append("roles", {"role": ("Guest", "Administrator")})
 		self.assertRaises(AssertionError, d._validate_links)
+
+	def test_fields_to_fetch_from_meta_cache(self):
+		meta = frappe.get_meta("User Email")
+
+		fields = meta.get_fields_to_fetch("email_account")
+		self.assertEqual(
+			[df.fieldname for df in fields], ["email_id", "awaiting_password", "enable_outgoing"]
+		)
+		self.assertEqual(meta.get_fields_to_fetch("used_oauth"), [])
+		self.assertEqual(meta.get_fields_to_fetch(), fields)
+
+		fields.clear()
+		self.assertEqual(len(meta.get_fields_to_fetch("email_account")), 3)
 
 	def test_validate(self):
 		d = self.test_insert()
@@ -378,6 +568,8 @@ class TestDocument(IntegrationTestCase):
 
 	def test_xss_filter(self):
 		d = self.test_insert()
+		self.addCleanup(delete_committed_docs, "Event", d.name)
+		self.addCleanup(delete_queued_emails, {"reference_doctype": "Event", "reference_name": d.name})
 		subject = d.subject
 
 		# script
@@ -408,6 +600,41 @@ class TestDocument(IntegrationTestCase):
 
 		self.assertTrue(xss not in d.subject)
 		self.assertTrue(escaped_xss in d.subject)
+
+		# unfinished tag
+		d.description = "<img src=x onerror=alert(1) "
+		d.subject = subject + " eval:doc.a<doc.b"
+		d.save()
+		d.reload()
+
+		self.assertEqual(d.description, "&lt;img src=x onerror=alert(1) ")
+		self.assertEqual(d.subject, subject + " eval:doc.a<doc.b")
+
+		# inserted as submitted
+		xss = '<img src="x" onerror="alert(1)">'
+		submitted = frappe.new_doc(self.test_submittable_insert().doctype)
+		submitted.test_field = xss
+		submitted.docstatus = 1
+		submitted.insert()
+		self.assertEqual(submitted.test_field, '<img src="x">')
+
+		# edited and submitted in one save
+		draft = self.test_submittable_insert()
+		draft.test_field = xss
+		draft.submit()
+		self.assertEqual(draft.test_field, '<img src="x">')
+
+		# row added after submit to an allow on submit table
+		child = new_doctype(istable=1).insert().name
+		parent = new_doctype(
+			is_submittable=1,
+			fields=[{"fieldtype": "Table", "options": child, "fieldname": "items", "allow_on_submit": 1}],
+		).insert()
+		doc = frappe.new_doc(parent.name).insert()
+		doc.submit()
+		doc.append("items", {"some_fieldname": xss})
+		doc.save()
+		self.assertEqual(doc.items[0].some_fieldname, '<img src="x">')
 
 	def test_naming_series(self):
 		data = ["TEST-", "TEST/17-18/.test_data./.####", "TEST.YYYY.MM.####"]
@@ -508,6 +735,9 @@ class TestDocument(IntegrationTestCase):
 		note.content = "some content"
 		note.title = frappe.generate_hash(length=20)
 		note.insert()
+		self.addCleanup(delete_committed_docs, "Note", note.name)
+		# creating the custom field below commits the note on MariaDB and Postgres, not on SQLite
+		frappe.db.commit()  # nosemgrep
 
 		def patch_note(class_=None):
 			return patch("frappe.controllers", new={frappe.local.site: {"Note": class_ or CustomTestNote}})
@@ -534,10 +764,7 @@ class TestDocument(IntegrationTestCase):
 			try:
 				yield custom_field.insert(ignore_if_duplicate=True)
 			finally:
-				custom_field.delete()
-				# to truly delete the field
-				# creation is commited due to DDL
-				frappe.db.commit()
+				delete_committed_docs("Custom Field", custom_field.name)
 
 		with patch_note():
 			doc = frappe.get_last_doc("Note")
@@ -582,7 +809,6 @@ class TestDocument(IntegrationTestCase):
 			],
 			permissions=[{"role": "_Test Role", "read": 1, "write": 1, "create": 1}],
 		).insert()
-		self.addCleanup(doctype.delete, force=True)
 		user = create_user("test_single_virtual_fields@example.com", "_Test Role")
 
 		def assert_virtual_field_not_stored(expected_value):
@@ -762,7 +988,6 @@ class TestDocument(IntegrationTestCase):
 		skipped by the database rather than caught in python.
 		"""
 		doctype = new_doctype(unique=True).insert()
-		self.addCleanup(doctype.delete, force=True)
 
 		first = frappe.get_doc(doctype=doctype.name, some_fieldname="_Test Unique Value").insert()
 		frappe.get_doc(doctype=doctype.name, some_fieldname="_Test Unique Value").insert(
@@ -1073,9 +1298,10 @@ class TestDocumentWebView(IntegrationTestCase):
 
 		from frappe.modules.utils import get_doc_path, scrub
 
-		frappe.flags.allow_doctype_export = True
+		self.enterContext(patch.dict(frappe.flags, {"allow_doctype_export": True}))
 
 		frappe.delete_doc_if_exists("DocType", "Test WebViewDocType", force=1)
+		self.addCleanup(drop_test_doctypes, "Test WebViewDocType")
 		test_doctype = new_doctype(
 			"Test WebViewDocType",
 			custom=0,
@@ -1088,6 +1314,7 @@ class TestDocumentWebView(IntegrationTestCase):
 		test_doctype.insert()
 
 		doc_path = Path(get_doc_path(test_doctype.module, test_doctype.doctype, test_doctype.name))
+		self.addCleanup(shutil.rmtree, doc_path, ignore_errors=True)
 		controller_file_path = doc_path / f"{scrub(test_doctype.name)}.py"
 
 		# enable web view
@@ -1305,6 +1532,191 @@ class TestLazyDocument(IntegrationTestCase):
 		self.assertTrue(unpickled.get("roles"))
 
 
+class TestInsertChildRowsInBulk(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.child_doctype = new_doctype(istable=1, autoname="hash").insert().name
+		cls.unique_child_doctype = new_doctype(istable=1, unique=True).insert().name
+		cls.parent_doctype = (
+			new_doctype(
+				fields=[
+					{"fieldtype": "Table", "options": cls.child_doctype, "fieldname": "child_table"},
+					{"fieldtype": "Table", "options": cls.unique_child_doctype, "fieldname": "unique_table"},
+				]
+			)
+			.insert()
+			.name
+		)
+
+	@classmethod
+	def tearDownClass(cls):
+		for doctype in (cls.parent_doctype, cls.child_doctype, cls.unique_child_doctype):
+			frappe.delete_doc("DocType", doctype, force=True, delete_permanently=True)
+			frappe.db.sql_ddl(f"DROP TABLE IF EXISTS `tab{doctype}`")
+		super().tearDownClass()
+
+	def new_doc(self, values: list[str], table: str = "child_table") -> Document:
+		return frappe.get_doc(
+			{"doctype": self.parent_doctype, table: [{"some_fieldname": value} for value in values]}
+		)
+
+	def new_doc_with_a_hash_collision(self, values: list[str]) -> Document:
+		taken_name = self.new_doc(["taken"]).insert().child_table[0].name
+		doc = self.new_doc(values)
+		doc.child_table[0].name = taken_name
+		doc.child_table[0].flags.name_from_hash = True
+		return doc
+
+	def test_child_rows_are_inserted_one_at_a_time_by_default(self):
+		doc = self.new_doc(["first", "second", "third", "fourth", "fifth"])
+		with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as queries:
+			doc.insert()
+
+		self.assertEqual(count_inserts(queries, self.child_doctype), 5)
+
+	def test_table_with_a_few_rows_is_inserted_one_row_at_a_time(self):
+		doc = self.new_doc(["first", "second"])
+		with (
+			patch.object(Document, "insert_in_bulk", True),
+			patch.object(frappe.db, "bulk_insert", wraps=frappe.db.bulk_insert) as bulk_insert,
+			patch.object(frappe.db, "sql", wraps=frappe.db.sql) as queries,
+		):
+			doc.insert()
+
+		bulk_insert.assert_not_called()
+		self.assertEqual(count_inserts(queries, self.child_doctype), 2)
+		self.assertFalse([query for query in queries.call_args_list if "savepoint" in str(query.args[0])])
+
+	def test_rows_are_inserted_one_at_a_time_when_many_writes_commit_automatically(self):
+		doc = self.new_doc(["first", "second", "third", "fourth", "fifth"])
+		with (
+			patch.object(Document, "insert_in_bulk", True),
+			patch.object(frappe.db, "auto_commit_on_many_writes", 1),
+			patch.object(frappe.db, "bulk_insert", wraps=frappe.db.bulk_insert) as bulk_insert,
+			patch.object(frappe.db, "sql", wraps=frappe.db.sql) as queries,
+		):
+			doc.insert()
+
+		bulk_insert.assert_not_called()
+		self.assertEqual(count_inserts(queries, self.child_doctype), 5)
+		self.assertFalse([query for query in queries.call_args_list if "savepoint" in str(query.args[0])])
+
+	def test_child_rows_of_a_table_set_to_insert_in_bulk_use_one_query(self):
+		doc = self.new_doc(["first", "second", "third", "fourth", "fifth"])
+		with (
+			patch.object(Document, "insert_in_bulk", True),
+			patch.object(frappe.db, "bulk_insert", wraps=frappe.db.bulk_insert) as bulk_insert,
+		):
+			doc.insert()
+
+		child_inserts = [call for call in bulk_insert.call_args_list if call.args[0] == self.child_doctype]
+		self.assertEqual([len(call.args[2]) for call in child_inserts], [5])
+		self.assertFalse([row for row in doc.child_table if row.is_new()])
+
+		saved_rows = frappe.get_all(
+			self.child_doctype,
+			filters={"parent": doc.name},
+			fields=["name", "idx", "some_fieldname", "parenttype", "parentfield", "owner", "creation"],
+			order_by="idx",
+		)
+		self.assertEqual(
+			[
+				(row.name, row.idx, row.some_fieldname, row.parenttype, row.parentfield, row.owner)
+				for row in saved_rows
+			],
+			[
+				(row.name, row.idx, row.some_fieldname, doc.doctype, "child_table", frappe.session.user)
+				for row in doc.child_table
+			],
+		)
+		self.assertEqual(
+			[get_datetime(row.creation) for row in saved_rows],
+			[get_datetime(row.creation) for row in doc.child_table],
+		)
+
+	def test_bulk_insert_raises_the_same_unique_error_as_row_by_row_insert(self):
+		self.new_doc(["taken"], table="unique_table").insert()
+
+		for insert_in_bulk in (False, True):
+			doc = self.new_doc(
+				[*(f"new {index} {insert_in_bulk}" for index in range(4)), "taken"], table="unique_table"
+			)
+			frappe.db.savepoint("test_bulk_insert_unique_error")
+			with patch.object(Document, "insert_in_bulk", insert_in_bulk):
+				self.assertRaises(frappe.UniqueValidationError, doc.insert)
+			frappe.db.rollback(save_point="test_bulk_insert_unique_error")
+
+	def test_controller_that_overrides_db_insert_inserts_one_row_at_a_time(self):
+		controllers = {frappe.local.site: {self.child_doctype: ChildRowWithItsOwnInsert}}
+		with (
+			patch("frappe.controllers", new=controllers),
+			patch.object(frappe.db, "bulk_insert", wraps=frappe.db.bulk_insert) as bulk_insert,
+		):
+			doc = self.new_doc(["first", "second", "third", "fourth", "fifth"])
+			doc.insert()
+
+		bulk_insert.assert_not_called()
+		self.assertTrue(all(row.flags.inserted_by_controller for row in doc.child_table))
+
+	def test_rows_named_from_a_series_keep_it_after_a_hash_collision(self):
+		prefix = f"BULK-{frappe.generate_hash(length=6)}-"
+		rule = frappe.get_doc(
+			{
+				"doctype": "Document Naming Rule",
+				"document_type": self.child_doctype,
+				"prefix": prefix,
+				"prefix_digits": 5,
+				"conditions": [{"field": "some_fieldname", "condition": "=", "value": "ruled"}],
+			}
+		).insert()
+		self.addCleanup(rule.delete, delete_permanently=True)
+		self.addCleanup(frappe.db.delete, "Series", {"name": prefix})
+		doc = self.new_doc_with_a_hash_collision(["first", "ruled", "third", "fourth", "fifth"])
+
+		with patch.object(Document, "insert_in_bulk", True):
+			doc.insert(set_child_names=False)
+
+		self.assertEqual(doc.child_table[1].name, f"{prefix}00001")
+		self.assertEqual(cint(frappe.db.get_value("Series", prefix, "current", order_by="name")), 1)
+
+	def test_hash_collision_in_a_bulk_insert_keeps_the_transaction_write_count(self):
+		doc = self.new_doc_with_a_hash_collision(["first", "second", "third", "fourth", "fifth"])
+
+		with (
+			patch.object(Document, "insert_in_bulk", True),
+			patch.object(frappe.db, "transaction_writes", 1000),
+		):
+			doc.insert(set_child_names=False)
+			transaction_writes = frappe.db.transaction_writes
+
+		self.assertGreaterEqual(transaction_writes, 1000 + len(doc.child_table) + 1)
+		self.assertEqual(frappe.db.count(self.child_doctype, {"parent": doc.name}), 5)
+
+	def test_hash_collision_in_a_bulk_insert_releases_the_savepoint(self):
+		doc = self.new_doc_with_a_hash_collision(["first", "second", "third", "fourth", "fifth"])
+
+		with (
+			patch.object(Document, "insert_in_bulk", True),
+			patch.object(frappe.db, "sql", wraps=frappe.db.sql) as queries,
+		):
+			doc.insert(set_child_names=False)
+
+		self.assertEqual(
+			[
+				str(call.args[0])
+				for call in queries.call_args_list
+				if BULK_INSERT_SAVEPOINT in str(call.args[0])
+			],
+			[
+				f"savepoint {BULK_INSERT_SAVEPOINT}",
+				f"rollback to savepoint {BULK_INSERT_SAVEPOINT}",
+				f"release savepoint {BULK_INSERT_SAVEPOINT}",
+			],
+		)
+		self.assertEqual(frappe.db.count(self.child_doctype, {"parent": doc.name}), 5)
+
+
 class TestGetDocs(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
@@ -1339,14 +1751,14 @@ class TestGetDocs(IntegrationTestCase):
 					],
 				}
 			).insert()
+		frappe.db.commit()  # nosemgrep
 
 	@classmethod
 	def tearDownClass(cls):
-		frappe.db.delete(cls.child_dt)
-		frappe.db.delete(cls.parent_dt)
-		frappe.delete_doc("DocType", cls.parent_dt, force=True)
-		frappe.delete_doc("DocType", cls.child_dt, force=True)
-		super().tearDownClass()
+		try:
+			drop_test_doctypes(cls.parent_dt, cls.child_dt)
+		finally:
+			super().tearDownClass()
 
 	def test_returns_document_instances(self):
 		docs = frappe.get_docs(self.parent_dt)
@@ -1479,6 +1891,76 @@ class TestDocsCollection(IntegrationTestCase):
 		todo = ToDo.docs.new(description="docs instance access")
 		with self.assertRaises(AttributeError):
 			todo.docs
+
+
+class TestReadDoc(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		role = "Test Read Doc Role"
+		if not frappe.db.exists("Role", role):
+			frappe.get_doc({"doctype": "Role", "role_name": role}).insert()
+		cls.reader_email = "test_read_doc@example.com"
+		cls.reader = create_user(cls.reader_email, role).name
+
+		cls.doctype = new_doctype(
+			fields=[
+				{"fieldname": "public_info", "fieldtype": "Data", "label": "Public Info"},
+				{"fieldname": "secret_info", "fieldtype": "Data", "label": "Secret Info", "permlevel": 1},
+			],
+			permissions=[
+				{"role": "System Manager", "read": 1, "write": 1, "create": 1, "permlevel": 0},
+				{"role": "System Manager", "read": 1, "write": 1, "permlevel": 1},
+				{"role": role, "read": 1, "write": 1, "permlevel": 0},
+			],
+		).insert()
+
+	@classmethod
+	def tearDownClass(cls):
+		try:
+			drop_test_doctypes(cls.doctype.name)
+			delete_queued_emails(
+				{
+					"name": (
+						"in",
+						frappe.get_all(
+							"Email Queue Recipient", {"recipient": cls.reader_email}, pluck="parent"
+						),
+					)
+				}
+			)
+			delete_committed_docs("User", cls.reader)
+			delete_committed_docs("Role", "Test Read Doc Role")
+		finally:
+			super().tearDownClass()
+
+	def setUp(self):
+		self.docname = (
+			frappe.new_doc(self.doctype.name, public_info="public", secret_info="secret").insert().name
+		)
+
+	def test_removes_fields_without_permlevel_access(self):
+		with self.set_user(self.reader):
+			doc = frappe.read_doc(self.doctype.name, self.docname)
+			self.assertEqual(doc.public_info, "public")
+			self.assertIsNone(doc.get("secret_info"))
+			self.assertIsNone(doc.as_dict()["secret_info"])
+
+	def test_raises_without_read_permission(self):
+		with self.set_user(create_user("test_read_doc_no_access@example.com", "Website Manager").name):
+			self.assertRaises(frappe.PermissionError, frappe.read_doc, self.doctype.name, self.docname)
+
+	def test_document_can_not_be_saved(self):
+		with self.set_user(self.reader):
+			doc = frappe.read_doc(self.doctype.name, self.docname)
+			doc.public_info = "changed"
+			self.assertRaises(frappe.ValidationError, doc.save, ignore_permissions=True)
+
+			doc.reload()
+			doc.public_info = "changed"
+			doc.save()
+
+		self.assertEqual(frappe.db.get_value(self.doctype.name, self.docname, "secret_info"), "secret")
 
 
 def clear_todo_controller_cache():

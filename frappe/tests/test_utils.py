@@ -13,6 +13,7 @@ from mimetypes import guess_type
 from typing import Literal
 from unittest.mock import patch
 
+import responses
 from hypothesis import given
 from hypothesis import strategies as st
 from PIL import Image
@@ -245,6 +246,11 @@ class TestFilters(IntegrationTestCase):
 		}
 		self.assertFalse(evaluate_filters(doc, [("last_password_reset_date", "Timespan", "today")]))
 
+	def test_time_comparison(self):
+		self.assertFalse(compare(time(8), "=", time(9), "Time"))
+		self.assertTrue(compare(time(8), "<", "09:00:00", "Time"))
+		self.assertTrue(compare(time(8, microsecond=1), "=", timedelta(hours=8, microseconds=1), "Time"))
+
 	def test_between_operator(self):
 		"""Test 'between' operator for inclusive range checks."""
 		# Numbers
@@ -438,12 +444,12 @@ class TestMoney(IntegrationTestCase):
 				(0, "NGN Zero only."),
 				("Fail", ""),
 			],
-			"MRO": [
-				(5000, "MRO Five Thousand only."),
-				(5000.0, "MRO Five Thousand only."),
-				(1.4, "MRO One and Two Khoums only."),
+			"MRU": [
+				(5000, "MRU Five Thousand only."),
+				(5000.0, "MRU Five Thousand only."),
+				(1.4, "MRU One and Two Khoums only."),
 				(0.2, "One Khoums only."),
-				(0, "MRO Zero only."),
+				(0, "MRU Zero only."),
 				("Fail", ""),
 			],
 			"USD": [
@@ -650,6 +656,43 @@ class TestHTMLUtils(IntegrationTestCase):
 		nested_doc = json.dumps({"doc": {"items": [{"description": '<div class="x"><p>hi</p></div>'}]}})
 		self.assertEqual(sanitize_html_payload(nested_doc), nested_doc)
 
+	def test_sanitize_html_data_uri(self):
+		from frappe.utils.html_utils import sanitize_html, sanitize_html_payload
+
+		png = '<img src="data:image/png;base64,iVBORw0KGgo=">'
+		self.assertEqual(sanitize_html(png), png)
+		named = '<img src="data:image/png;filename=a.png;base64,iVBORw0KGgo=">'
+		self.assertEqual(sanitize_html(named), named)
+		payload = json.dumps({"description": f"<p>{png}</p>"})
+		self.assertEqual(sanitize_html_payload(payload), payload)
+
+		for unsafe in (
+			'<img src="data:image/svg+xml;base64,PHN2Zz4=">',
+			'<img src="data:text/html;base64,PHNjcmlwdD4=">',
+			'<img src="data:image/png;filename=a.exe;base64,iVBORw0KGgo=">',
+			'<img src="data:image/png;charset=x;base64,iVBORw0KGgo=">',
+			'<img src="data:image/png,<svg onload=alert(1)>">',
+			'<img src="&#100;ata:text/html,x">',
+			'<img srcset="data:image/png;base64,iVBORw0KGgo= 1x">',
+			'<a href="data:image/png;base64,iVBORw0KGgo=">x</a>',
+			'<a href="data:text/html,<script>alert(1)</script>">x</a>',
+			'<iframe src="data:text/html,<script>alert(1)</script>"></iframe>',
+		):
+			self.assertNotIn("data:", sanitize_html(unsafe).lower(), unsafe)
+
+		for unsafe in (
+			'<a href="da\tta:text/html,<script>alert(1)</script>">x</a>',
+			'<a href="da&#9;ta:text/html,x">x</a>',
+			'<a href="d\nata:text/html,x">x</a>',
+			'<a href="\x01data:text/html,x">x</a>',
+			'<img src="data\t:image/svg+xml;base64,PHN2Zz4=">',
+		):
+			self.assertNotIn("href", sanitize_html(unsafe), unsafe)
+			self.assertNotIn("src", sanitize_html(unsafe), unsafe)
+
+		for text in ('<img src="/a.png" alt="Data: sales chart">', '<span title="data: x">s</span>'):
+			self.assertEqual(sanitize_html(text), text)
+
 	def test_sanitize_svg(self):
 		from frappe.utils.html_utils import sanitize_svg
 
@@ -659,6 +702,14 @@ class TestHTMLUtils(IntegrationTestCase):
 		self.assertNotIn("onload", clean)
 
 		self.assertIsNone(sanitize_svg(None))
+
+	def test_md_to_html_with_html_tag_over_lines(self):
+		from frappe.utils import md_to_html
+
+		source = '<table border="1"\n\tstyle="width:100%">\n<tr><td>Snack</td></tr>\n</table>'
+		html = md_to_html(source)
+		self.assertIn("<td>Snack</td>", html)
+		self.assertIsNone(html.toc_html)
 
 
 class TestValidationUtils(IntegrationTestCase):
@@ -902,6 +953,25 @@ class TestImage(IntegrationTestCase):
 		self.addCleanup(os.remove, public)
 		self.assertTrue(get_image_thumbnail_uri("/files/thumbnail_public.jpg").startswith("data:image/"))
 
+	def test_image_thumbnail_fetch_rechecks_resolved_address(self):
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		frappe.local._print_thumbnail_cache = {}
+		url = "https://images.example.com/photo.jpg"
+		addresses = iter(("93.184.216.34", "127.0.0.1"))
+
+		def getaddrinfo(host, *args, **kwargs):
+			return [(2, 1, 6, "", (next(addresses), 0))]
+
+		with (
+			open(frappe.get_app_path("frappe", "tests", "data", "exif_sample_image.jpg"), "rb") as image,
+			responses.RequestsMock(assert_all_requests_are_fired=False) as mocked,
+			patch("socket.getaddrinfo", side_effect=getaddrinfo),
+		):
+			mocked.add(responses.GET, url, body=image.read())
+			self.assertEqual(get_image_thumbnail_uri(url), url)
+			self.assertFalse(mocked.calls)
+
 	def test_optimize_image(self):
 		image_file_path = frappe.get_app_path("frappe", "tests", "data", "sample_image_for_optimization.jpg")
 		content_type = guess_type(image_file_path)[0]
@@ -914,6 +984,18 @@ class TestImage(IntegrationTestCase):
 		self.assertLessEqual(width, 500)
 		self.assertLessEqual(height, 500)
 		self.assertLess(len(optimized_content), len(original_content))
+
+	def test_optimize_image_fills_transparency_with_white(self):
+		image_file_path = frappe.get_app_path("frappe", "tests", "data", "sample_image_for_optimization.jpg")
+		image = Image.open(image_file_path).convert("RGBA")
+		image.paste((0, 0, 0, 0), (0, 0, image.width // 2, image.height))
+		content = io.BytesIO()
+		image.save(content, format="PNG")
+
+		with self.set_user("test@example.com"):
+			optimized_content = optimize_image(content.getvalue(), "image/jpeg")
+
+		self.assertEqual(Image.open(io.BytesIO(optimized_content)).getpixel((10, 10)), (255, 255, 255))
 
 	def test_optimize_pdf(self):
 		from pypdf import PdfReader
@@ -998,6 +1080,32 @@ class TestImage(IntegrationTestCase):
 			optimize_pdf(out.getvalue())
 
 		replace.assert_called_once()
+
+	def test_optimize_pdf_skips_large_content_stream_drawn_on_every_page(self):
+		from pypdf import PdfWriter
+		from pypdf.generic import ArrayObject, DecodedStreamObject, NameObject
+
+		from frappe.utils.pdf import MAX_REPEATED_CONTENT_BYTES, optimize_pdf
+
+		stream = DecodedStreamObject()
+		stream.set_data(b"q Q\n" * (MAX_REPEATED_CONTENT_BYTES // 8))
+
+		for wrap in (
+			lambda writer, ref: ref,
+			lambda writer, ref: ArrayObject([ref]),
+			lambda writer, ref: writer._add_object(ArrayObject([ref])),
+		):
+			writer = PdfWriter()
+			ref = writer._add_object(stream.flate_encode())
+			for _ in range(4):
+				writer.add_blank_page(100, 100)[NameObject("/Contents")] = wrap(writer, ref)
+			out = io.BytesIO()
+			writer.write(out)
+			content = out.getvalue()
+
+			with patch("pypdf.PdfWriter.compress_identical_objects") as compress_identical:
+				self.assertEqual(optimize_pdf(content), content)
+			compress_identical.assert_not_called()
 
 	def test_optimize_pdf_skips_unprocessable_image_but_optimizes_rest(self):
 		from pypdf import PdfReader, PdfWriter
@@ -1571,6 +1679,22 @@ class TestXlsxUtils(IntegrationTestCase):
 		self.assertEqual(rows[2][1].data_type, "n")
 		self.assertEqual(rows[2][1].value, -5)
 
+	def test_time_values_get_number_format(self):
+		"""time / timedelta values must not be written as raw day fractions."""
+		from openpyxl import load_workbook
+
+		from frappe.utils.xlsxutils import XLSXStyleBuilder, make_xlsx
+
+		data = [
+			["in_time", "duration"],
+			[time(8, 0), timedelta(hours=9, minutes=30)],
+		]
+		wb = load_workbook(make_xlsx(data, "Test Sheet"))
+		ws = wb.active
+
+		self.assertEqual(ws["A2"].number_format, XLSXStyleBuilder.get_time_format())
+		self.assertEqual(ws["B2"].number_format, "[h]:mm:ss")
+
 
 class TestCsvUtils(IntegrationTestCase):
 	def test_escape_formula_injection_prefixes_trigger_chars(self):
@@ -1920,11 +2044,14 @@ class TestMiscUtils(IntegrationTestCase):
 		self.assertIn(frappe.local.site, get_sites())
 
 	def test_get_site_info(self):
-		info = get_site_info()
+		from frappe.core.doctype.user.test_user import test_user
+
+		with test_user(roles=["System Manager"], generated_id=True) as user:
+			info = get_site_info()
 
 		installed_apps = [app["app_name"] for app in info["installed_apps"]]
 		self.assertIn("frappe", installed_apps)
-		self.assertGreaterEqual(len(info["users"]), 1)
+		self.assertIn(user.email, [u["email"] for u in info["users"]])
 
 	def test_get_url_to_form(self):
 		self.assertTrue(get_url_to_form("System Settings").endswith("/desk/system-settings"))
@@ -2087,6 +2214,77 @@ class TestTBSanitization(IntegrationTestCase):
 		self.assertNotIn("super-secret-value", traceback)
 		self.assertNotIn("sk_live_should_not_leak", traceback)
 		self.assertIn("val", traceback)  # the unrelated "other" key must survive
+
+	def test_sanitization_masks_keys_of_nested_dicts(self):
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		try:
+			kwargs = {"headers": {"Authorization": "Token super-secret-value"}}  # noqa: F841
+			raise Exception
+		except Exception:
+			with patch.dict(frappe.conf, {"developer_mode": 1}):
+				traceback = frappe.get_traceback(with_context=True)
+
+		self.assertIn("kwargs =", traceback)
+		self.assertNotIn("super-secret-value", traceback)
+
+	def test_sanitization_masks_urlencoded_string_secrets(self):
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		try:
+			body = (  # noqa: F841
+				"redirect_uri=https://example.com/cb?token=nested-secret"
+				"&grant_type=refresh_token&client_id=public-client"
+				"&client_secret=super-secret-client&refresh_token=super-secret-refresh"
+			)
+			url = (  # noqa: F841
+				"https://example.com/cb?access_token=super-secret-access"
+				"&%74oken=encoded-secret&password=part-one?part-two&state=ok#id_token=super-secret-fragment"
+			)
+			raise Exception
+		except Exception:
+			with patch.dict(frappe.conf, {"developer_mode": 1}):
+				traceback = frappe.get_traceback(with_context=True)
+
+		self.assertNotIn("nested-secret", traceback)
+		self.assertNotIn("super-secret-client", traceback)
+		self.assertNotIn("super-secret-refresh", traceback)
+		self.assertNotIn("super-secret-access", traceback)
+		self.assertNotIn("encoded-secret", traceback)
+		self.assertNotIn("part-one", traceback)
+		self.assertNotIn("part-two", traceback)
+		self.assertNotIn("super-secret-fragment", traceback)
+		self.assertIn("grant_type=refresh_token", traceback)
+		self.assertIn("client_id=public-client", traceback)
+		self.assertIn("state=ok", traceback)
+
+	def test_sanitization_masks_mapping_subclasses(self):
+		from oauthlib.oauth2.rfc6749.tokens import OAuth2Token
+		from requests.structures import CaseInsensitiveDict
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		try:
+			data = OAuth2Token(  # noqa: F841
+				{
+					"access_token": "super-secret-access",
+					"refresh_token": "super-secret-refresh",
+					"scope": "openid",
+				}
+			)
+			headers = CaseInsensitiveDict(  # noqa: F841
+				{"Authorization": "Bearer super-secret-bearer", "Accept": "application/json"}
+			)
+			raise Exception
+		except Exception:
+			with patch.dict(frappe.conf, {"developer_mode": 1}):
+				traceback = frappe.get_traceback(with_context=True)
+
+		self.assertNotIn("super-secret-access", traceback)
+		self.assertNotIn("super-secret-refresh", traceback)
+		self.assertNotIn("super-secret-bearer", traceback)
+		self.assertIn("openid", traceback)
+		self.assertIn("application/json", traceback)
 
 	def test_sanitization_is_case_insensitive(self):
 		try:
@@ -2559,3 +2757,31 @@ class TestMsgPrint(UnitTestCase):
 		self.assertEqual(str(raised.exception), "first<br>second")
 		printed.assert_called_once()
 		self.assertNotIn("<br>", printed.call_args.args[0])
+
+
+class TestAddUserInfo(IntegrationTestCase):
+	def test_add_user_info_by_id_or_email(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		with test_user(roles=[], generated_id=True) as user:
+			user_info = {}
+			frappe.utils.add_user_info([user.name, user.email.upper(), None], user_info)
+
+			self.assertEqual(user_info[user.name].name, user.name)
+			self.assertEqual(user_info[user.email.upper()].name, user.name)
+
+	def test_add_user_info_prefers_the_id(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		with test_user(roles=[], generated_id=True) as other:
+			legacy = frappe.new_doc(
+				"User", email=f"legacy_{other.email}", first_name="Legacy", send_welcome_email=0
+			)
+			# a clash from before v17, which validation refuses now
+			legacy.flags.ignore_validate = True
+			legacy.insert(set_name=other.email)
+			self.addCleanup(legacy.delete, force=True, ignore_permissions=True)
+
+			user_info = {}
+			frappe.utils.add_user_info(other.email, user_info)
+			self.assertEqual(user_info[other.email].name, legacy.name)

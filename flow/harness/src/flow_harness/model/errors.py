@@ -22,6 +22,12 @@ _CONTEXT_OVERFLOW_MARKERS = (
 	"exceeds the context window",
 	"maximum context length",
 	"prompt is too long",
+	"exceed context limit",
+	"maximum context limit",
+	"longer than the model's context length",
+	"input tokens exceed the configured limit",
+	"exceeds the available context size",
+	"exceeds the maximum number of tokens allowed",
 )
 _NON_TRANSIENT_RATE_LIMIT_MARKERS = (
 	"insufficient quota",
@@ -82,18 +88,25 @@ def provider_error_from_http(
 ) -> ProviderError:
 	"""Classify a native provider HTTP response."""
 	detail = provider_error_detail(body) or f"HTTP {status_code}"
-	return _classify_untyped(
+	error = _classify_untyped(
 		provider=provider,
 		detail=detail,
 		status_code=status_code,
 		headers=headers,
 	)
+	if error.kind == "rate_limit" and error.retry_after_seconds is None:
+		# OpenRouter puts the reset time in the body
+		raw = body.decode(errors="replace") if isinstance(body, bytes) else body
+		error.retry_after_seconds = _rate_limit_reset_seconds(
+			raw if isinstance(raw, str) else json.dumps(raw)
+		)
+	return error
 
 
 def normalize_provider_error(error: Exception, *, provider: str) -> ProviderError:
 	"""Normalize native-provider and raw httpx failures."""
 	status_code, headers, detail = _exception_context(error)
-	if isinstance(error, httpx.TimeoutException):
+	if isinstance(error, (TimeoutError, httpx.TimeoutException)):
 		return _provider_error(
 			kind="timeout",
 			retryable=True,
@@ -117,51 +130,6 @@ def normalize_provider_error(error: Exception, *, provider: str) -> ProviderErro
 		provider=provider,
 		detail=detail,
 		status_code=status_code,
-		headers=headers,
-	)
-
-
-def normalize_litellm_error(error: Exception, *, provider: str) -> ProviderError:
-	"""Map LiteLLM's public exception hierarchy into Flow's error model."""
-	from litellm import exceptions as litellm_exceptions
-
-	status_code, headers, detail = _exception_context(error)
-	kind: ProviderErrorKind
-	retryable: bool
-
-	if isinstance(error, litellm_exceptions.ContextWindowExceededError):
-		kind, retryable = "context_overflow", False
-	elif isinstance(error, litellm_exceptions.BudgetExceededError):
-		kind, retryable = "rate_limit", False
-	elif isinstance(error, litellm_exceptions.RateLimitError):
-		kind = "rate_limit"
-		limit_type = getattr(error, "rate_limit_type", None)
-		retryable = limit_type not in {"budget", "max_iterations"} and not _has_non_transient_rate_limit(
-			detail
-		)
-	elif isinstance(error, litellm_exceptions.Timeout):
-		kind, retryable = "timeout", True
-	elif isinstance(error, litellm_exceptions.APIConnectionError):
-		kind, retryable = "transport", True
-	elif isinstance(
-		error,
-		(
-			litellm_exceptions.AuthenticationError,
-			litellm_exceptions.PermissionDeniedError,
-		),
-	):
-		kind, retryable = "auth", _is_expired_auth(detail)
-	elif isinstance(error, litellm_exceptions.APIResponseValidationError):
-		kind, retryable = "unknown", False
-	else:
-		return normalize_provider_error(error, provider=provider)
-
-	return _provider_error(
-		kind=kind,
-		retryable=retryable,
-		status_code=status_code,
-		provider=provider,
-		detail=detail,
 		headers=headers,
 	)
 
@@ -204,6 +172,8 @@ def provider_error_detail(value: Any) -> str:
 	sources: list[Mapping[str, Any]] = [value]
 	for key in ("error", "response"):
 		nested = value.get(key)
+		if key == "error" and isinstance(nested, str) and nested.strip():
+			parts.append(nested.strip())  # some providers send the message alone
 		if isinstance(nested, Mapping):
 			sources.append(nested)
 			nested_error = nested.get("error")
@@ -214,9 +184,32 @@ def provider_error_detail(value: Any) -> str:
 		# and by flow's own HTTP boundary.
 		for key in ("type", "code", "message", "detail"):
 			item = source.get(key)
-			if isinstance(item, str) and item.strip():
+			if key in ("message", "detail") and isinstance(item, (Mapping, list)):
+				item = _faults(item)  # Mistral and FastAPI send a list
+			# Anthropic's envelope types every error body "error": it says nothing
+			if isinstance(item, str) and item.strip() and item.strip() != "error":
 				parts.append(item.strip())
+		# OpenRouter: the upstream provider's message
+		metadata = source.get("metadata")
+		raw = metadata.get("raw") if isinstance(metadata, Mapping) else None
+		if isinstance(raw, (Mapping, list)):
+			raw = json.dumps(raw)
+		if isinstance(raw, str) and raw.strip():
+			parts.append(raw.strip())
 	return ": ".join(dict.fromkeys(parts))
+
+
+def _faults(value: Mapping | list) -> str:
+	"""Each fault's place and message; never the refused value, which may hold a key."""
+	faults = value.get("detail") if isinstance(value, Mapping) else value
+	if not isinstance(faults, list):
+		return ""
+	said = []
+	for fault in faults:
+		if isinstance(fault, Mapping) and isinstance(fault.get("msg"), str):
+			where = ".".join(str(part) for part in fault.get("loc") or ())
+			said.append(f"{where}: {fault['msg']}" if where else fault["msg"])
+	return "; ".join(said)
 
 
 def _classify_untyped(
@@ -246,6 +239,8 @@ def _classify_untyped(
 		(status_code is not None and status_code >= 500)
 		or status_code in {409, 425}
 		or any(marker in normalized for marker in _OVERLOADED_MARKERS)
+		# Anthropic's and Grove's type for a fault of their own, which only a stream sends without a status
+		or (status_code is None and "api error" in normalized)
 	):
 		kind = "overloaded"
 		retryable = True

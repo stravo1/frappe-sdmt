@@ -47,10 +47,11 @@ frappe.PermissionEngine = class PermissionEngine {
 			label: __("Document Type"),
 			fieldtype: "Link",
 			options: "DocType",
-			get_query: function () {
+			get_query: () => {
 				return {
 					filters: {
 						istable: 0,
+						name: ["not in", this.options.not_allowed_doctypes],
 					},
 				};
 			},
@@ -78,16 +79,13 @@ frappe.PermissionEngine = class PermissionEngine {
 		this.set_from_route();
 	}
 
-	set_from_route() {
+	async set_from_route() {
 		if (!this.doctype_select) {
-			// selects not yet loaded, call again after a bit
-			setTimeout(() => {
-				this.set_from_route();
-			}, 500);
 			return;
 		}
 		if (frappe.get_route()[1]) {
-			this.doctype_select.set_value(frappe.get_route()[1]);
+			const doctype = await this.doctype_select.validate(frappe.get_route()[1]);
+			this.doctype_select.set_input(doctype);
 		} else if (frappe.route_options) {
 			if (frappe.route_options.doctype) {
 				this.doctype_select.set_value(frappe.route_options.doctype);
@@ -108,6 +106,7 @@ frappe.PermissionEngine = class PermissionEngine {
 				page: "permission_manager",
 				method: "get_standard_permissions",
 				args: { doctype: doctype },
+				type: "GET",
 				callback: callback,
 			});
 		}
@@ -355,6 +354,7 @@ frappe.PermissionEngine = class PermissionEngine {
 					page: "permission_manager",
 					method: "get_users_with_role",
 					args: { role },
+					type: "GET",
 					callback: function (r) {
 						let message_html = "";
 

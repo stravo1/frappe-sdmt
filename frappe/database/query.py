@@ -1,10 +1,11 @@
 import datetime
+import json
 import re
 import warnings
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal
 
-from pypika.enums import Arithmetic
+from pypika.enums import Arithmetic, DatePart
 from pypika.queries import QueryBuilder, Table
 from pypika.terms import AggregateFunction, ArithmeticExpression, Star, Term, ValueWrapper
 
@@ -26,7 +27,13 @@ from frappe.database.utils import (
 	is_order_by_in_select,
 )
 from frappe.model import CORE_DOCTYPES as PERMITTED_CORE_DOCTYPES
-from frappe.model import OPTIONAL_FIELDS, get_permitted_fields, numeric_fieldtypes
+from frappe.model import (
+	DEFAULT_FIELDS,
+	OPTIONAL_FIELDS,
+	child_table_fields,
+	get_permitted_fields,
+	numeric_fieldtypes,
+)
 from frappe.model.document import DOCTYPES_FOR_DOCTYPE, Document
 from frappe.query_builder import Criterion, Field, Order, functions
 from frappe.query_builder.custom import Month, MonthName, Quarter, Year
@@ -47,6 +54,7 @@ CORE_DOCTYPES = DOCTYPES_FOR_DOCTYPE | frozenset(
 
 
 TABLES_WITHOUT_DOCTYPE = frozenset(("Singles", "Sessions", "Series"))
+STANDARD_FIELDS = DEFAULT_FIELDS | OPTIONAL_FIELDS | frozenset(child_table_fields)
 
 # What MariaDB coerces `''` to in `is set`; postgres rejects `''` for these columns.
 # No real date equals MariaDB's zero date, so only NULL is empty for dates.
@@ -58,6 +66,20 @@ IS_SET_EMPTY_VALUES: dict[str, int | str | None] = {
 }
 # A NULL column's stand-in in db_query-style IFNULL filters; no real date is 0001-01-01.
 IFNULL_FALLBACK_VALUES = {**IS_SET_EMPTY_VALUES, "Date": "0001-01-01", "Datetime": "0001-01-01"}
+
+
+class EscapedLikeCriterion(Criterion):
+	def __init__(self, criterion: Criterion):
+		super().__init__()
+		self.criterion = criterion
+		criterion.has_escape_clause = True
+
+	def nodes_(self):
+		yield self
+		yield from self.criterion.nodes_()
+
+	def get_sql(self, **kwargs: Any) -> str:
+		return f"{self.criterion.get_sql(**kwargs)} ESCAPE '!'"
 
 
 class JSONColumnCast(functions.Cast):
@@ -158,6 +180,71 @@ def _apply_datetime_field_filter_conversion(between_values: tuple | list, doctyp
 	return (from_val, to_val)
 
 
+def get_between_date_filter(value, df=None) -> str:
+	"""Handle datetime filter bounds for between filter values.
+
+	If date is passed but fieldtype is datetime then
+	        from part is converted to start of day and to part is converted to end of day.
+	If any of filter part (to or from) are missing then:
+	        start or end of current day is assumed as fallback.
+	If fieldtypes match with filter values then:
+	        no change is applied.
+	"""
+	from frappe.utils.data import convert_type_for_between_filters
+
+	fieldtype = (df and df.fieldtype) or "Datetime"
+
+	from_date = frappe.utils.nowdate()
+	to_date = frappe.utils.nowdate()
+
+	if value and isinstance(value, list | tuple):
+		if len(value) >= 1:
+			from_date = value[0]
+		if len(value) >= 2:
+			to_date = value[1]
+
+	if fieldtype == "Datetime":
+		from_date = convert_type_for_between_filters(from_date, set_time=datetime.time())
+		to_date = convert_type_for_between_filters(to_date, set_time=datetime.time(23, 59, 59, 999999))
+		return f"'{frappe.db.format_datetime(from_date)}' AND '{frappe.db.format_datetime(to_date)}'"
+
+	return f"'{frappe.db.format_date(from_date)}' AND '{frappe.db.format_date(to_date)}'"
+
+
+def get_additional_filter_field(additional_filters_config, f, value):
+	additional_filter = additional_filters_config[f.operator.lower()]
+	f = frappe._dict(frappe.get_attr(additional_filter["get_field"])())
+	if f.query_value:
+		for option in f.options:
+			option = frappe._dict(option)
+			if option.value == value:
+				f.value = option.query_value
+	return f
+
+
+def get_date_range(operator: str, value: str):
+	from frappe.utils import get_timespan_date_range
+
+	timespan_map = {
+		"1 week": "week",
+		"1 month": "month",
+		"3 months": "quarter",
+		"6 months": "6 months",
+		"1 year": "year",
+	}
+	period_map = {
+		"previous": "last",
+		"next": "next",
+	}
+
+	if operator != "timespan":
+		timespan = f"{period_map[operator]} {timespan_map[value]}"
+	else:
+		timespan = value
+
+	return get_timespan_date_range(timespan)
+
+
 if TYPE_CHECKING:
 	from frappe.query_builder import DocType
 
@@ -170,6 +257,9 @@ SIMPLE_FIELD_PATTERN = re.compile(r"^\w+$")
 
 # Pattern for detecting SQL function calls: identifier followed by opening parenthesis
 FUNCTION_CALL_PATTERN = re.compile(r"^\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\(", flags=re.ASCII)
+
+# `nulls first` / `nulls last` at the end of an Order By declaration
+NULLS_ORDER_PATTERN = re.compile(r"\s+nulls\s+(first|last)$", flags=re.IGNORECASE)
 
 
 # Pattern to validate field names in SELECT:
@@ -228,6 +318,8 @@ FUNCTION_MAPPING = {
 
 # Functions that accept '*' as an argument (e.g., COUNT(*))
 STAR_ALLOWED_FUNCTIONS = frozenset(("COUNT",))
+
+EXTRACT_DATE_PARTS = frozenset(part.value for part in DatePart)
 
 # Mapping from operator names to pypika Arithmetic enum values
 # Operators use dict format: {"ADD": [left, right], "as": "alias"}
@@ -295,7 +387,6 @@ class Engine:
 		self.is_postgres = db_type == "postgres"
 		self.is_sqlite = db_type == "sqlite"
 		self.user = user or frappe.session.user
-		self.parent_doctype = parent_doctype
 		self.reference_doctype = reference_doctype
 		self.apply_permissions = not ignore_permissions
 		self.ignore_user_permissions = ignore_user_permissions
@@ -318,13 +409,14 @@ class Engine:
 			self.table = qb.DocType(table)
 
 		assert isinstance(self.doctype, str) and self.doctype, "doctype must be a non-empty string"
+		self.parent_doctype = parent_doctype if parent_doctype and frappe.is_table(self.doctype) else None
 
 		if frappe.flags.get("ignore_user_permissions_for_doctype") == self.doctype:
 			self.ignore_user_permissions = True
 
 		if self.apply_permissions:
 			self.check_select_permission()
-			self.permission_doctype = parent_doctype or self.doctype
+			self.permission_doctype = self.parent_doctype or self.doctype
 			self.permission_table = (
 				qb.DocType(self.permission_doctype) if self.permission_doctype != self.doctype else self.table
 			)
@@ -662,8 +754,6 @@ class Engine:
 		additional_filters_config = get_additional_filters_from_hooks()
 		if operator.lower() in additional_filters_config:
 			f = frappe._dict(doctype=doctype or self.doctype, fieldname=field, operator=operator, value=value)
-			from frappe.model.db_query import get_additional_filter_field
-
 			resolved = get_additional_filter_field(additional_filters_config, f, value)
 			operator = resolved.get("operator")
 			value = resolved.get("value", value)
@@ -690,17 +780,37 @@ class Engine:
 		if isinstance(value, Document):
 			frappe.throw(_("Document cannot be used as a filter value"))
 		_operator = operator
+		escape_like = False
+
+		if (
+			isinstance(field, str)
+			and field in ("_assign", "_liked_by")
+			and _operator.casefold() in ("in", "not in")
+			and _value
+		):
+			values = _value.split(",") if isinstance(_value, str) else _value
+			if members := [v for v in values if v]:
+				member_operator = "=" if _operator.casefold() == "in" else "!="
+				criteria = [
+					self._build_criterion_for_simple_filter(field, v, member_operator, doctype)
+					for v in members
+				]
+				if empty_members := [v for v in values if not v]:
+					criteria.append(
+						self._build_criterion_for_simple_filter(field, empty_members, _operator, doctype)
+					)
+				return Criterion.any(criteria) if member_operator == "=" else Criterion.all(criteria)
 
 		# _assign and _liked_by store a JSON array of user ids, so `=`/`!=` never match a
 		# single member; treat them as `like`/`not like` against the serialized value.
 		if isinstance(field, str) and field in ("_assign", "_liked_by") and _operator in ("=", "!="):
 			_operator = "like" if _operator == "=" else "not like"
 			if isinstance(_value, str) and _value:
-				_value = f"%{_value}%"
+				member = json.dumps(_value).replace("!", "!!").replace("%", "!%").replace("_", "!_")
+				_value = f"%{member}%"
+				escape_like = True
 
 		if _operator.lower() in ("timespan", "previous", "next"):
-			from frappe.model.db_query import get_date_range
-
 			_value = get_date_range(_operator.lower(), _value)
 			_operator = "between"
 
@@ -715,8 +825,6 @@ class Engine:
 			if isinstance(_value, list | tuple) and len(_value) == 2:
 				_value = _apply_datetime_field_filter_conversion(_value, doctype or self.doctype, field)
 			elif isinstance(_value, str):
-				from frappe.model.db_query import get_between_date_filter
-
 				target_meta = frappe.get_meta(doctype or self.doctype)
 				df = target_meta.get_field(field)
 				_value = tuple(
@@ -818,7 +926,8 @@ class Engine:
 				fallback_value = self._get_ifnull_fallback(target_doctype, filter_field_name)
 				_value = tuple(fallback_value if v is None else v for v in _value)
 
-			return operator_fn(comparison_field, _value)
+			criterion = operator_fn(comparison_field, _value)
+			return EscapedLikeCriterion(criterion) if escape_like else criterion
 
 	def _parse_nested_filters(self, nested_list: list | tuple) -> "Criterion | None":
 		"""Parses a nested filter list like [cond1, 'and', cond2, 'or', cond3, ...] into a pypika Criterion."""
@@ -1020,8 +1129,6 @@ class Engine:
 			else:
 				# Field belongs to the main doctype or doctype wasn't specified differently
 				# If doctype wasn't specified, and the field isn't a standard field and doesn't exist in main doctype, check child tables
-				from frappe.model import child_table_fields, default_fields, optional_fields
-
 				if self.doctype in CORE_DOCTYPES:
 					meta = None
 				else:
@@ -1033,7 +1140,7 @@ class Engine:
 				if (
 					meta
 					and not doctype
-					and target_fieldname not in default_fields + optional_fields + child_table_fields
+					and target_fieldname not in STANDARD_FIELDS
 					and not meta.has_field(target_fieldname)
 				):
 					for df in meta.get_table_fields(include_computed=True):
@@ -1083,8 +1190,11 @@ class Engine:
 		if fieldname in OPTIONAL_FIELDS:
 			return
 
-		# Skip field permission check if doctype has no permissions defined
 		meta = frappe.get_meta(doctype)
+		if not parent_doctype and meta.istable:
+			parent_doctype = self.parent_doctype or self.doctype
+
+		# Skip field permission check if doctype has no permissions defined
 		if not meta.get_permissions(parenttype=parent_doctype):
 			return
 
@@ -1115,6 +1225,21 @@ class Engine:
 		permitted_fields = permission_source(doctype, parent_doctype, permission_type)
 
 		if fieldname not in permitted_fields:
+			df = meta.get_field(fieldname)
+			if (
+				df
+				and df.fieldtype in frappe.model.table_fields
+				and df.permlevel
+				in meta.get_permlevel_access(permission_type, parenttype=parent_doctype, user=self.user)
+			):
+				frappe.throw(
+					_("{0} is a table field. Use one of its fields instead, for example {1}.").format(
+						frappe.bold(f"{doctype}.{fieldname}"), frappe.bold(f"{fieldname}.name")
+					),
+					frappe.ValidationError,
+					title=_("Invalid Field"),
+				)
+
 			frappe.throw(
 				_("You do not have permission to access field: {0}").format(
 					frappe.bold(f"{doctype}.{fieldname}")
@@ -1395,14 +1520,14 @@ class Engine:
 			self._apply_default_order_by()
 			return
 
-		parsed_order_fields = self._validate_order_by(order_by)
-		for order_field, order_direction in parsed_order_fields:
+		for order_field, order_direction, nulls in self._validate_order_by(order_by):
 			if self.is_postgres and self.is_aggregate_query:
-				self.query = self.query.orderby(
-					self._normalize_postgres_order_field(order_field), order=order_direction
-				)
-			else:
-				self.query = self.query.orderby(order_field, order=order_direction)
+				order_field = self._normalize_postgres_order_field(order_field)
+			if nulls:
+				# `IS NULL` sorts NULLs the same way on every database, unlike `NULLS FIRST/LAST`
+				nulls_order = Order.desc if nulls == "first" else Order.asc
+				self.query = self.query.orderby(order_field.isnull(), order=nulls_order)
+			self.query = self.query.orderby(order_field, order=order_direction)
 
 	def _can_apply_distinct_order_by(self, order_by: str) -> bool:
 		if not isinstance(order_by, str):
@@ -1585,8 +1710,9 @@ class Engine:
 
 		return parsed_fields
 
-	def _validate_order_by(self, order_by: str) -> list[tuple[Field | int, Order]]:
-		"""Validate the order_by string argument, apply joins for dynamic fields, and return parsed Field objects with directions."""
+	def _validate_order_by(self, order_by: str) -> list[tuple[Field | int, Order, str | None]]:
+		"""Validate the order_by string argument, apply joins for dynamic fields, and return parsed Field
+		objects with directions and the optional `nulls first` / `nulls last` placement."""
 		if not isinstance(order_by, str):
 			frappe.throw(_("Order By must be a string"), TypeError)
 
@@ -1595,6 +1721,11 @@ class Engine:
 
 		for declaration in order_by.split(","):
 			if _order_by := declaration.strip():
+				nulls = None
+				if match := NULLS_ORDER_PATTERN.search(_order_by):
+					nulls = match.group(1).lower()
+					_order_by = _order_by[: match.start()]
+
 				# Extract direction from end of declaration (handles backtick identifiers with spaces)
 				# Check if the last word is a valid direction
 				parts = _order_by.split()
@@ -1614,7 +1745,11 @@ class Engine:
 				assert order_direction in (Order.asc, Order.desc), "order direction must be asc or desc"
 
 				parsed_field = self._validate_and_parse_field_for_clause(field_name, "Order By")
-				parsed_order_fields.append((parsed_field, order_direction))
+				if nulls and isinstance(parsed_field, int):
+					frappe.throw(
+						_("NULLS FIRST/LAST needs a field, not a column position, in Order By"), ValueError
+					)
+				parsed_order_fields.append((parsed_field, order_direction, nulls))
 
 				if direction and direction not in valid_directions:
 					frappe.throw(
@@ -1712,8 +1847,8 @@ class Engine:
 			elif isinstance(field, Field):
 				if field.name == "*":
 					# Expand '*' to include all permitted fields
-					# Avoid reparsing '*' recursively by passing the actual list
-					allowed_fields.extend(self.parse_fields(list(permitted_fields_set)))
+					# Permitted fields are plain fieldnames from meta and need no parsing
+					allowed_fields.extend(self.table[fieldname] for fieldname in permitted_fields_set)
 				# Check if the field name is an optional field (like _user_tags) or in permitted fields
 				elif field.name in OPTIONAL_FIELDS or field.name in permitted_fields_set:
 					allowed_fields.append(field)
@@ -1856,7 +1991,7 @@ class Engine:
 		# build conditions from: if_owner constraint OR user permissions
 		conditions = []
 
-		if self.requires_owner_constraint(role_permissions):
+		if frappe.permissions.requires_owner_constraint(role_permissions):
 			# skip user perm check if owner constraint is required
 			conditions.append(table.owner == self.user)
 		elif user_perm_conditions := self.get_user_permission_conditions(doctype, table):
@@ -1948,24 +2083,6 @@ class Engine:
 		if frappe.only_has_select_perm(doctype, user=self.user):
 			return "select"
 		return "read"
-
-	def requires_owner_constraint(self, role_permissions):
-		"""Return True if "select" or "read" isn't available without being creator."""
-		if not role_permissions.get("has_if_owner_enabled"):
-			return
-
-		if_owner_perms = role_permissions.get("if_owner")
-		if not if_owner_perms:
-			return
-
-		# has select or read without if owner, no need for constraint
-		for perm_type in ("select", "read"):
-			if role_permissions.get(perm_type) and perm_type not in if_owner_perms:
-				return
-
-		# not checking if either select or read if present in if_owner_perms
-		# because either of those is required to perform a query
-		return True
 
 	def build_match_conditions(self, as_condition: bool = True) -> str | list:
 		"""Build permission-based conditions for the doctype."""
@@ -2601,6 +2718,8 @@ class SQLFunctionParser:
 			for arg in function_args:
 				parsed_arg = self._parse_and_validate_argument(arg, function_name=function_name)
 				parsed_args.append(parsed_arg)
+			if function_name == "EXTRACT" and parsed_args:
+				parsed_args[0] = self._validate_date_part(parsed_args[0])
 			function_call = func_class(*parsed_args)
 		elif isinstance(function_args, (int | float)):
 			function_call = func_class(function_args)
@@ -2725,7 +2844,8 @@ class SQLFunctionParser:
 		elif "`" in arg:
 			if parsed := self.engine._parse_backtick_field_notation(arg):
 				table_name, field_name = parsed
-				self.engine.check_select_field_permission(table_name, field_name)
+				parent_doctype = self.engine.parent_doctype if table_name == self.engine.doctype else None
+				self.engine.check_select_field_permission(table_name, field_name, parent_doctype)
 				return Table(f"tab{table_name}")[field_name]
 			else:
 				frappe.throw(
@@ -2751,6 +2871,16 @@ class SQLFunctionParser:
 				frappe.ValidationError,
 			)
 
+	def _validate_date_part(self, date_part) -> DatePart:
+		"""EXTRACT renders its date part as raw SQL, so only known units are allowed."""
+		if isinstance(date_part, str) and date_part.upper() in EXTRACT_DATE_PARTS:
+			return DatePart(date_part.upper())
+
+		frappe.throw(
+			_("Invalid date part for EXTRACT: {0}").format(date_part),
+			frappe.ValidationError,
+		)
+
 	def _is_valid_field_name(self, name: str) -> bool:
 		"""Check if a string is a valid field name."""
 		# Field names should only contain alphanumeric characters and underscores
@@ -2775,4 +2905,6 @@ class SQLFunctionParser:
 
 	def _check_function_field_permission(self, field_name: str):
 		if self.engine.apply_permissions and self.engine.doctype:
-			self.engine.check_select_field_permission(self.engine.doctype, field_name)
+			self.engine.check_select_field_permission(
+				self.engine.doctype, field_name, self.engine.parent_doctype
+			)

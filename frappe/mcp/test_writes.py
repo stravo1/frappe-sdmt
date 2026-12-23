@@ -7,6 +7,8 @@ import frappe
 from frappe.api import v2
 from frappe.desk.doctype.todo.todo import ToDo
 from frappe.mcp.test_utils import McpTestCase
+from frappe.tests.utils import delete_committed_docs
+from frappe.utils import get_user_by_email
 
 
 class TestWriteDocument(McpTestCase):
@@ -23,9 +25,17 @@ class TestWriteDocument(McpTestCase):
 	def tearDown(self):
 		try:
 			frappe.set_user("Administrator")
-			for name in self.names:
-				frappe.delete_doc_if_exists("ToDo", name)
-			frappe.db.commit()  # nosemgrep
+			frappe.db.rollback()
+			# a request that deletes a ToDo writes its "Deleted" comment with an agent version
+			deletion_comments = frappe.get_all(
+				"Comment",
+				{"comment_type": "Deleted", "subject": ("in", [f"ToDo {name}" for name in self.names])},
+				pluck="name",
+			)
+			delete_committed_docs("ToDo", *self.names)
+			if deletion_comments:
+				frappe.db.delete("Version", {"ref_doctype": "Comment", "docname": ("in", deletion_comments)})
+				frappe.db.commit()  # nosemgrep
 		finally:
 			super().tearDown()
 
@@ -107,7 +117,7 @@ class TestWriteDocument(McpTestCase):
 			data={"email": "mcp.forbidden@example.com", "first_name": "Forbidden"},
 		)
 		self.assertTrue(response.json["result"]["isError"])
-		self.assertFalse(frappe.db.exists("User", "mcp.forbidden@example.com"))
+		self.assertIsNone(get_user_by_email("mcp.forbidden@example.com"))
 
 	def test_client_flags_cannot_bypass_permissions(self):
 		response = self.write(
@@ -127,7 +137,7 @@ class TestWriteDocument(McpTestCase):
 			},
 		)
 		self.assertTrue(response.json["result"]["isError"])
-		self.assertFalse(frappe.db.exists("User", "mcp.forbidden@example.com"))
+		self.assertIsNone(get_user_by_email("mcp.forbidden@example.com"))
 
 	def test_required_document_fields(self):
 		response = self.write(tool="create_document", doctype="ToDo", data={})

@@ -7,12 +7,28 @@ import frappe
 from frappe.core.doctype.doctype.doctype import InvalidFieldNameError
 from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.tests import IntegrationTestCase
-from frappe.tests.utils import make_test_records_for_doctype
+from frappe.tests.utils import (
+	delete_audit_records,
+	delete_committed_docs,
+	drop_columns,
+	drop_test_doctypes,
+	make_test_records_for_doctype,
+	recording_audit_records,
+	recording_inserts,
+)
 
 EXTRA_TEST_RECORD_DEPENDENCIES = ["Custom Field", "Property Setter"]
 
 
 class TestCustomizeForm(IntegrationTestCase):
+	@classmethod
+	def tearDownClass(cls):
+		try:
+			# deleting a custom field keeps its column
+			drop_columns("Event", "custom_test_field", "custom_test_add_custom_field_via_customize_form")
+		finally:
+			super().tearDownClass()
+
 	def insert_custom_field(self):
 		frappe.delete_doc_if_exists("Custom Field", "Event-custom_test_field")
 		self.field = frappe.get_doc(
@@ -31,6 +47,8 @@ class TestCustomizeForm(IntegrationTestCase):
 		).insert()
 
 	def setUp(self):
+		self.audit_records = self.enterContext(recording_audit_records())
+		self.property_setters = self.enterContext(recording_inserts("Property Setter"))["Property Setter"]
 		self.insert_custom_field()
 		frappe.db.delete("Property Setter", dict(doc_type="Event"))
 		frappe.db.commit()
@@ -38,7 +56,15 @@ class TestCustomizeForm(IntegrationTestCase):
 
 	def tearDown(self):
 		frappe.delete_doc("Custom Field", self.field.name)
+		# customizing runs DDL, which commits, so remove the audit rows the test wrote
+		delete_audit_records(self.audit_records)
 		frappe.db.commit()
+		# and the property setters, with the column changes they made
+		setters = list(self.property_setters)
+		doctypes = set(frappe.get_all("Property Setter", {"name": ("in", setters or [""])}, pluck="doc_type"))
+		delete_committed_docs("Property Setter", *setters)
+		for doctype in doctypes:
+			frappe.db.updatedb(doctype)
 		frappe.clear_cache(doctype="Event")
 
 	def get_customize_form(self, doctype=None):
@@ -302,7 +328,7 @@ class TestCustomizeForm(IntegrationTestCase):
 			}
 		).insert()
 		self.addCleanup(self.reset_event_columns)
-		self.addCleanup(event.delete)
+		self.addCleanup(delete_committed_docs, "Event", event.name)
 
 	def reset_event_columns(self):
 		frappe.db.delete("Property Setter", dict(doc_type="Event"))
@@ -311,48 +337,44 @@ class TestCustomizeForm(IntegrationTestCase):
 		frappe.db.commit()  # nosemgrep
 
 	def test_custom_link(self):
-		try:
-			# create a dummy doctype linked to Event
-			testdt_name = "Test Link for Event"
-			testdt = new_doctype(
-				testdt_name, fields=[dict(fieldtype="Link", fieldname="event", options="Event")]
-			).insert()
+		# runs after tearDown commits the removal of the links; deleting the DocTypes keeps their tables
+		self.addCleanup(drop_test_doctypes, "Test Link for Event", "Test Link for Event 1")
+		# create a dummy doctype linked to Event
+		testdt_name = "Test Link for Event"
+		new_doctype(testdt_name, fields=[dict(fieldtype="Link", fieldname="event", options="Event")]).insert()
 
-			testdt_name1 = "Test Link for Event 1"
-			testdt1 = new_doctype(
-				testdt_name1, fields=[dict(fieldtype="Link", fieldname="event", options="Event")]
-			).insert()
+		testdt_name1 = "Test Link for Event 1"
+		new_doctype(
+			testdt_name1, fields=[dict(fieldtype="Link", fieldname="event", options="Event")]
+		).insert()
 
-			# add a custom link
-			d = self.get_customize_form("Event")
+		# add a custom link
+		d = self.get_customize_form("Event")
 
-			d.append("links", dict(link_doctype=testdt_name, link_fieldname="event", group="Tests"))
-			d.append("links", dict(link_doctype=testdt_name1, link_fieldname="event", group="Tests"))
+		d.append("links", dict(link_doctype=testdt_name, link_fieldname="event", group="Tests"))
+		d.append("links", dict(link_doctype=testdt_name1, link_fieldname="event", group="Tests"))
 
-			d.run_method("save_customization")
+		d.run_method("save_customization")
 
-			frappe.clear_cache()
-			event = frappe.get_meta("Event")
+		frappe.clear_cache()
+		event = frappe.get_meta("Event")
 
-			# check links exist
-			self.assertTrue([d.name for d in event.links if d.link_doctype == testdt_name])
-			self.assertTrue([d.name for d in event.links if d.link_doctype == testdt_name1])
+		# check links exist
+		self.assertTrue([d.name for d in event.links if d.link_doctype == testdt_name])
+		self.assertTrue([d.name for d in event.links if d.link_doctype == testdt_name1])
 
-			# check order
-			order = json.loads(event.links_order)
-			self.assertListEqual(order, [d.name for d in event.links])
+		# check order
+		order = json.loads(event.links_order)
+		self.assertListEqual(order, [d.name for d in event.links])
 
-			# remove the link
-			d = self.get_customize_form("Event")
-			d.links = []
-			d.run_method("save_customization")
+		# remove the link
+		d = self.get_customize_form("Event")
+		d.links = []
+		d.run_method("save_customization")
 
-			frappe.clear_cache()
-			event = frappe.get_meta("Event")
-			self.assertFalse([d.name for d in (event.links or []) if d.link_doctype == testdt_name])
-		finally:
-			testdt.delete()
-			testdt1.delete()
+		frappe.clear_cache()
+		event = frappe.get_meta("Event")
+		self.assertFalse([d.name for d in (event.links or []) if d.link_doctype == testdt_name])
 
 	def test_custom_internal_links(self):
 		# add a custom internal link
@@ -478,3 +500,41 @@ class TestCustomizeForm(IntegrationTestCase):
 		)
 
 		self.assertEqual(field_order_property, [df.fieldname for df in frappe.get_meta("ToDo").fields])
+
+	def test_field_order_saved_only_when_fields_are_moved(self):
+		field_order_filters = {"doc_type": "Event", "property": "field_order"}
+
+		try:
+			d = self.get_customize_form("Event")
+			d.getone("fields", {"fieldname": "subject"}).label = "Test Subject"
+			d.append("fields", {"label": "Test HTML Field", "fieldtype": "HTML", "is_custom_field": 1})
+			d.run_method("save_customization")
+			self.assertFalse(frappe.db.exists("Property Setter", field_order_filters))
+
+			d = self.get_customize_form("Event")
+			custom_field = d.getone("fields", {"fieldname": self.field.fieldname})
+			d.fields.remove(custom_field)
+			d.fields.insert(2, custom_field)
+			d.run_method("save_customization")
+			self.assertTrue(frappe.db.exists("Property Setter", field_order_filters))
+		finally:
+			frappe.delete_doc_if_exists("Custom Field", "Event-custom_test_html_field")
+
+	def test_field_order_kept_for_custom_section_break(self):
+		section_break = frappe.get_doc(
+			{
+				"doctype": "Custom Field",
+				"dt": "Event",
+				"fieldname": "custom_test_section_break",
+				"label": "Test Section Break",
+				"fieldtype": "Section Break",
+				"insert_after": "event_type",
+			}
+		).insert()
+
+		try:
+			field_order = [df.fieldname for df in frappe.get_meta("Event").fields]
+			self.get_customize_form("Event").run_method("save_customization")
+			self.assertEqual([df.fieldname for df in frappe.get_meta("Event").fields], field_order)
+		finally:
+			frappe.delete_doc("Custom Field", section_break.name)

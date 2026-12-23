@@ -7,7 +7,7 @@ import os
 import sys
 
 import orjson
-from werkzeug.exceptions import HTTPException, NotFound
+from werkzeug.exceptions import Gone, HTTPException, NotFound
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.middleware.shared_data import SharedDataMiddleware
 from werkzeug.serving import WSGIRequestHandler
@@ -16,7 +16,6 @@ from werkzeug.wsgi import ClosingIterator
 
 import frappe
 import frappe.api
-import frappe.handler
 import frappe.monitor
 import frappe.rate_limiter
 import frappe.recorder
@@ -26,11 +25,13 @@ from frappe import _
 from frappe.auth import SAFE_HTTP_METHODS, UNSAFE_HTTP_METHODS, HTTPRequest, check_request_ip, validate_auth
 from frappe.cell import get_site_for_host, is_multitenant
 from frappe.integrations.oauth2 import get_resource_url, handle_wellknown, is_oauth_metadata_enabled
+from frappe.mcp import access as mcp_access
 from frappe.middlewares import StaticDataMiddleware
 from frappe.permissions import handle_does_not_exist_error
 from frappe.utils import CallbackManager, cint, get_request_host
 from frappe.utils.data import escape_html
 from frappe.utils.error import log_error, log_error_snapshot
+from frappe.utils.memory_limit import set_memory_limit
 from frappe.website.page_renderers.error_page import ErrorPage
 from frappe.website.serve import get_response
 
@@ -45,6 +46,9 @@ preload_modules()
 preload_database_drivers()
 
 # end: module pre-loading
+
+# each web process imports this module once, at start: the gunicorn master with --preload, else each worker
+set_memory_limit()
 
 # better werkzeug default
 # this is necessary because frappe desk sends most requests as form data
@@ -130,16 +134,8 @@ def application(request: Request):
 		if request.method == "OPTIONS":
 			response = Response()
 
-		elif frappe.form_dict.cmd:
-			from frappe.deprecation_dumpster import deprecation_warning
-
-			deprecation_warning(
-				"unknown",
-				"v17",
-				f"{frappe.form_dict.cmd}: Sending `cmd` for RPC calls is deprecated, call REST API instead `/api/method/cmd`",
-			)
-			frappe.handler.handle()
-			response = frappe.utils.response.build_response("json")
+		elif request.path == "/" and (cmd := request.values.get("cmd")):
+			raise Gone(f"Calling methods with `cmd` is not supported, use /api/method/{cmd}")
 
 		elif request.path.startswith("/api/"):
 			response = frappe.api.handle(request)
@@ -173,6 +169,7 @@ def application(request: Request):
 
 	except Exception as e:
 		response = e.get_response(request.environ) if isinstance(e, HTTPException) else handle_exception(e)
+		frappe.local.flags.request_handled = True
 		if (db := getattr(frappe.local, "db", None)) and not isinstance(e, frappe.SiteSuspendedError):
 			db.rollback(chain=True)
 
@@ -258,6 +255,9 @@ def init_request(request):
 		request.max_content_length = cint(frappe.local.conf.get("max_file_size")) or 25 * 1024 * 1024
 	if not streaming_request:
 		make_form_dict(request)
+
+	# Only the v1 router sets `cmd`, from the path. Apps' auth hooks read it as the method that runs.
+	frappe.local.form_dict.pop("cmd", None)
 
 	if request.method != "OPTIONS":
 		frappe.local.http_request = HTTPRequest()
@@ -375,10 +375,12 @@ def set_cors_headers(response):
 
 
 def set_authenticate_headers(response: Response):
-	headers = {
-		"WWW-Authenticate": f'Bearer resource_metadata="{get_resource_url()}/.well-known/oauth-protected-resource"'
-	}
-	response.headers.update(headers)
+	metadata_url = f"{get_resource_url()}/.well-known/oauth-protected-resource"
+	scope = ""
+	if frappe.request.path == mcp_access.MCP_ENDPOINT and mcp_access.additional_roles():
+		metadata_url += mcp_access.MCP_ENDPOINT
+		scope = f', scope="{mcp_access.MCP_SCOPE}"'
+	response.headers["WWW-Authenticate"] = f'Bearer resource_metadata="{metadata_url}"{scope}'
 
 
 def make_form_dict(request: Request):
@@ -434,13 +436,6 @@ def handle_exception(e):
 	elif isinstance(e, frappe.SessionStopped):
 		response = frappe.utils.response.handle_session_stopped()
 
-	elif (
-		http_status_code == 500
-		and (frappe.db and isinstance(e, frappe.db.InternalError))
-		and (frappe.db and (frappe.db.is_deadlocked(e) or frappe.db.is_timedout(e)))
-	):
-		http_status_code = 508
-
 	elif http_status_code == 401:
 		response = ErrorPage(
 			http_status_code=http_status_code,
@@ -463,8 +458,15 @@ def handle_exception(e):
 		).render()
 
 	elif http_status_code == 429:
-		# a refused request slot has no rate limiter response
-		response = frappe.rate_limiter.respond() or Response(_("Too Many Requests"), status=429)
+		# a refused request slot (max_concurrent_requests_per_site) has no rate limiter response
+		response = (
+			frappe.rate_limiter.respond()
+			or ErrorPage(
+				http_status_code=http_status_code,
+				title=_("Too Many Requests"),
+				message=_("Please try again later."),
+			).render()
+		)
 
 	else:
 		response = ErrorPage(
@@ -486,6 +488,7 @@ def handle_exception(e):
 
 
 def sync_database():
+	frappe.local.flags.request_handled = True
 	db = getattr(frappe.local, "db", None)
 	if not db:
 		# db isn't initialized, can't commit or rollback

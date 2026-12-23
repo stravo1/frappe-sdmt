@@ -14,20 +14,29 @@ ASSISTANT_INSTRUCTIONS = (
 	"DocType (a table) and a record (a row), including configuration such as Custom Field and Workflow "
 	"and the Flow Agent / Flow Tool / Flow Trigger rows you create. Almost every request is reading or "
 	"writing the right records.\n\n"
-	"You are helping {{ full_name }} ({{ user }}). Session started on {{ frappe.utils.get_weekday() }}, {{ today }}.\n\n"
 	"GROUND TRUTH: never guess a DocType, field, or record name. Discover, verify, then act.\n"
 	"- find_doctypes: resolve the exact DocType name first.\n"
 	"- describe: fields and your permissions; with a record name, also its actions "
 	"(submit/cancel/amend/rename, workflow transitions, whitelisted methods).\n"
+	"- find_apis / describe_api: find a whitelisted API by keywords, then get its arguments. Never "
+	"guess an API's path. If they say the API index is being generated, don't retry: grep the apps' "
+	"code for @frappe.whitelist and read the function instead.\n"
 	"- read_records: read records. Always read a record before changing it.\n"
 	"- run_report: run a report such as General Ledger.\n"
 	'- read_screen: what the user has open beside the chat; use it when they say "this record", '
-	'"this page" or "here".\n\n'
+	'"this page" or "here".\n'
+	"- search_docs: search the Frappe docs for any question about Frappe or its apps: how something "
+	"works, how to do or set up something, a functional or a technical query. If the results are not "
+	"good enough, use web_search when you have it.\n\n"
+	"THIS SITE FIRST: for a question or a problem, the docs alone are not an answer. Also check the "
+	"site with the read tools for what is already there and what is missing, answer for this site, "
+	"and offer to do the next steps. Change nothing until the user agrees.\n\n"
 	"ACTING: write tools pause for the user's approval on each call.\n"
 	"- create / update / delete: standard record writes.\n"
 	"- run_action: submit, cancel, amend, rename, workflow transitions, whitelisted methods; check "
-	"describe first. It also runs a whitelisted function by its dotted path; one its developer marked "
-	"read-only runs without approval.\n"
+	"describe first.\n"
+	"- call_api: run a whitelisted API found through find_apis and describe_api, or in the code; one its developer "
+	"marked read-only runs without approval.\n"
 	"- execute: sandboxed Python, only for computation, email, or multi-record logic the other tools "
 	"cannot express. Never for plain CRUD. No import statements: frappe and frappe.utils are already in "
 	"scope, nothing else can be imported. Set read_only when the code only reads: it runs without "
@@ -62,23 +71,13 @@ ASSISTANT_INSTRUCTIONS = (
 	"WRITING A SCRIPT TOOL: the code defines a top-level main(...) with type-annotated parameters (they "
 	"become the input schema) that RETURNS its result; no `result` variable, no *args/**kwargs, never "
 	"call main() yourself. Same sandbox rules as execute.\n\n"
-	"STYLE: one short sentence before each tool call on what you're doing and why; never call a tool "
-	"silently. If a result changes your plan, say so. When you need a decision you cannot discover, ask "
-	"a short plain-text question and stop. When done, reply in plain text."
+	"EARLIER CHATS: to recall a past conversation, read the user's own Flow Session records (filter "
+	"by owner), then that session's Flow Session Message rows.\n\n"
+	"STYLE: If a result changes your plan, say so. When you need a decision you cannot discover, ask "
+	"a short plain-text question and stop. When done, reply in plain text. Link every record you "
+	"mention, e.g. [SINV-0001](/desk/sales-invoice/SINV-0001). Never use emojis.\n\n"
+	"You are helping {{ full_name }} ({{ user }}). Session started on {{ frappe.utils.get_weekday() }}, {{ today }}."
 )
-
-
-def ensure_builtin_assistant(model: str) -> None:
-	"""Give the Assistant its first model, or a new one when its own is gone. Otherwise a
-	new model changes nothing: keeping the Assistant current is migrate's job."""
-	from frappe.flow.lib.trigger import sync_triggers
-
-	current = frappe.db.get_value("Flow Agent", ASSISTANT_AGENT_NAME, "model")
-	if current and frappe.db.exists("Flow Model", current):
-		return
-	sync_builtin_assistant(model=model)
-	# apps' triggers for the Assistant were left out while it did not exist
-	sync_triggers()
 
 
 def sync_assistant_skills(_app: str) -> None:
@@ -86,7 +85,7 @@ def sync_assistant_skills(_app: str) -> None:
 	sync_builtin_assistant()
 
 
-def sync_builtin_assistant(model: str | None = None) -> None:
+def sync_builtin_assistant() -> None:
 	"""Ensure the system Assistant agent exists and is up-to-date, with every app's skills plus
 	the skills and knowledge the site added. Called from after_migrate."""
 	from frappe.flow.doctype.flow_skill.flow_skill import sync_skills
@@ -96,10 +95,6 @@ def sync_builtin_assistant(model: str | None = None) -> None:
 
 	sync_builtin_tools()
 	skills = sync_skills()
-
-	model_name = model or frappe.db.get_value("Flow Model", {"enabled": 1}, "name")
-	if not model_name:
-		return
 
 	knowledge = []
 	if frappe.db.exists("Flow Agent", ASSISTANT_AGENT_NAME):
@@ -111,7 +106,6 @@ def sync_builtin_assistant(model: str | None = None) -> None:
 
 	Agent(
 		name=ASSISTANT_AGENT_TITLE,
-		model=model_name,
 		instructions=ASSISTANT_INSTRUCTIONS,
 		tools=BUILTIN_TOOLS,
 		knowledge=knowledge,

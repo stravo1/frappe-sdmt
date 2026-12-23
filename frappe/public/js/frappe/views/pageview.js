@@ -25,7 +25,8 @@ frappe.views.pageview = {
 	with_page: function (name, callback) {
 		if (frappe.standard_pages[name]) {
 			if (!frappe.pages[name]) {
-				frappe.standard_pages[name]();
+				const loading = frappe.standard_pages[name]();
+				if (loading instanceof Promise) return loading.then(callback);
 			}
 			callback();
 			return;
@@ -47,6 +48,7 @@ frappe.views.pageview = {
 			return frappe.call({
 				method: "frappe.desk.desk_page.getpage",
 				args: { name: name },
+				type: "GET",
 				callback: function (r) {
 					if (!r.docs._dynamic_page) {
 						try {

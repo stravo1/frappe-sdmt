@@ -140,14 +140,14 @@ import useStudioStore from "@/stores/studioStore"
 import useCanvasStore from "@/stores/canvasStore"
 import { getBlockInfo } from "@/utils/helpers"
 import setPanAndZoom from "@/utils/panAndZoom"
-import Block from "@/utils/block"
+import Block from "@/runtime/utils/block"
 import { revealVariantOption } from "@/utils/variantsEditor"
 import { useCanvasDropZone } from "@/utils/useCanvasDropZone"
 import { useCanvasUtils } from "@/utils/useCanvasUtils"
 import type { BreakpointConfig, CanvasHistory } from "@/types/StudioCanvas"
 import type { Slot } from "@/types"
 import { useCanvasEvents } from "@/utils/useCanvasEvents"
-import { getBlockCopy } from "@/utils/serializer"
+import { getBlockCopy } from "@/runtime/utils/serializer"
 import { useCanvasNavigationGuard } from "@/utils/useCanvasNavigationGuard"
 
 const props = defineProps({
@@ -268,8 +268,9 @@ function selectBlock(block: Block, e: MouseEvent | null, setBreakpoint = true) {
 	}
 
 	if (setBreakpoint && e) {
+		// an event from outside the canvas, such as a drop in Layers, has no breakpoint
 		const { breakpoint } = getBlockInfo(e)
-		setActiveBreakpoint(breakpoint)
+		if (breakpoint) setActiveBreakpoint(breakpoint)
 	}
 
 	store.focusRightPanelFor(block)
