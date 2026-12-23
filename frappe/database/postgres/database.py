@@ -1202,6 +1202,25 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			self._cursor = original_cursor
 			new_cursor.close()
 
+	@contextmanager
+	def read_only_savepoint(self):
+		if not self._conn:
+			self.connect()
+		self._conn.execute("SAVEPOINT read_only; SET LOCAL transaction_read_only = on", prepare=False)
+		was_read_only, self.in_read_only_transaction = self.in_read_only_transaction, True
+		# a commit in the block would end the savepoint, and the read-only mode with it
+		self._disable_transaction_control += 1
+		try:
+			yield
+		finally:
+			self._disable_transaction_control -= 1
+			self.in_read_only_transaction = was_read_only
+			status = self._conn.info.transaction_status
+			if status == TransactionStatus.INERROR:
+				self._conn.execute("ROLLBACK TO SAVEPOINT read_only")
+			if status != TransactionStatus.UNKNOWN:
+				self._conn.execute("RELEASE SAVEPOINT read_only")
+
 	@staticmethod
 	def _advisory_lock_key(key) -> int:
 		import hashlib

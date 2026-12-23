@@ -1276,6 +1276,12 @@ class Database:
 			self._set_session_read_only(False)
 			self.rollback()
 
+	@contextmanager
+	def read_only_savepoint(self):
+		"""Refuse every write and row lock in the block, and keep the open transaction as it was.
+		Only Postgres can do this inside a transaction; other databases run the block as it is."""
+		yield
+
 	def _set_session_read_only(self, read_only: bool) -> None:
 		# on MariaDB, DDL or a raw COMMIT ends a read-only transaction; a read-only session refuses it
 		if self.db_type == "mariadb":

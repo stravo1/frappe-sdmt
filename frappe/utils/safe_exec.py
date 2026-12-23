@@ -895,7 +895,8 @@ def read_sql(query, *args, **kwargs):
 	"""a wrapper for frappe.db.sql to allow reads"""
 	query = str(query)
 	check_safe_sql_query(query)
-	return frappe.db.sql(query, *args, **kwargs)
+	with frappe.db.read_only_savepoint():
+		return frappe.db.sql(query, *args, **kwargs)
 
 
 def check_safe_sql_query(query: str, throw: bool = True) -> bool:

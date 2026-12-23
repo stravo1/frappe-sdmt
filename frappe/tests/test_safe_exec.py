@@ -5,6 +5,7 @@ import frappe
 import frappe.integrations.utils
 import frappe.utils.safe_exec as safe_exec_utils
 from frappe.tests import IntegrationTestCase
+from frappe.tests.test_query_builder import db_type_is, run_only_if
 from frappe.utils.jinja import get_jenv, get_jinja_hooks, render_template
 from frappe.utils.safe_exec import (
 	SAFE_EXEC_CONFIG_KEY,
@@ -204,6 +205,41 @@ class TestSafeExec(IntegrationTestCase):
 			self.assertFalse(safe_exec_utils.check_safe_sql_query(query, throw=False), query)
 
 		self.assertTrue(safe_exec_utils.check_safe_sql_query("explain select name from tabToDo", throw=False))
+
+	@run_only_if(db_type_is.POSTGRES)
+	def test_script_queries_are_read_only(self):
+		for query in (
+			"""frappe.db.sql("select name from tabUser limit 1 for update")""",
+			"""frappe.db.sql("select name from tabUser limit 1 for update", auto_commit=1)""",
+			"""frappe.qb.from_("User").select("name").limit(1).for_update().run()""",
+		):
+			self.assertRaises(frappe.InReadOnlyMode, safe_exec, query)
+			self.assertRaises(frappe.InReadOnlyMode, render_template, "{{ " + query + " }}")
+
+	def test_a_script_can_write_around_its_queries(self):
+		script = """
+todo = frappe.get_doc(doctype="ToDo", description="before").insert()
+frappe.db.sql("select name from tabToDo limit 1")
+frappe.qb.from_("ToDo").select("name").limit(1).run()
+frappe.db.get_value("ToDo", todo.name, "name", for_update=True)
+todo.description = "after"
+todo.save()
+"""
+		_locals = {}
+		safe_exec(script, None, _locals)
+		self.assertEqual(frappe.db.get_value("ToDo", _locals["todo"].name, "description"), "after")
+
+	@run_only_if(db_type_is.POSTGRES)
+	def test_a_refused_query_keeps_the_open_transaction(self):
+		todo = frappe.get_doc(doctype="ToDo", description="open transaction").insert()
+		self.assertRaises(
+			frappe.InReadOnlyMode,
+			safe_exec,
+			"""frappe.db.sql("select name from tabUser limit 1 for update", auto_commit=1)""",
+		)
+		self.assertTrue(frappe.db.exists("ToDo", todo.name))
+		frappe.db.rollback()
+		self.assertFalse(frappe.db.exists("ToDo", todo.name))
 
 	def test_query_builder(self):
 		_locals = dict(out=None)

@@ -1,7 +1,10 @@
 import inspect
+import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from enum import Enum
 from importlib import import_module
+from types import FrameType
 from typing import Any, get_type_hints
 
 # These PyPika classes are intentionally extended with Frappe's long-standing
@@ -193,7 +196,8 @@ def execute_query(query, *args, _db=None, **kwargs):
 	if db.db_type == "sqlite":
 		# The SQLite query builder already emitted the target dialect.
 		kwargs["_skip_sqlite_transpilation"] = True
-	result = db.sql(query, params, *args, **kwargs)  # nosemgrep
+	with db.read_only_savepoint() if is_script_query(sys._getframe(1)) else nullcontext():
+		result = db.sql(query, params, *args, **kwargs)  # nosemgrep
 
 	if child_queries and result:
 		execute_child_queries(child_queries, result)
@@ -218,6 +222,18 @@ def execute_query(query, *args, _db=None, **kwargs):
 				result = [row[:-1] for row in result]
 
 	return result
+
+
+def is_script_query(caller: FrameType) -> bool:
+	"""Return True for any query of a template, and for a query that a Server Script runs itself.
+	The framework's own queries in a script may lock rows, as `doc.save()` does."""
+	from frappe.utils.safe_exec import SERVER_SCRIPT_FILE_PREFIX
+
+	flags = frappe.local.flags
+	return bool(
+		flags.in_render_safe_exec
+		or (flags.in_safe_exec and caller.f_code.co_filename.startswith(SERVER_SCRIPT_FILE_PREFIX))
+	)
 
 
 def mask_child_query_fields(child_queries, result):
