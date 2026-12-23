@@ -327,6 +327,32 @@ class TestPdf(IntegrationTestCase):
 		pdf = pdfgen.get_pdf("<p>body text</p>")
 		self.assertIn("body text", PdfReader(io.BytesIO(pdf)).pages[0].extract_text())
 
+	def test_site_scripts_are_read_as_utf8(self):
+		import os
+
+		from frappe.utils.chromium import CDPSocketClient, ChromiumManager, Page
+		from frappe.utils.pdf import get_host_url
+
+		path = frappe.get_site_path("public", "files", "test-utf8-script.js")
+		with open(path, "w", encoding="utf-8") as script:
+			script.write('window.mark = "é ▶";')
+		self.addCleanup(os.remove, path)
+		generator, token = ChromiumManager.acquire()
+		self.addCleanup(generator.release, token)
+		if not generator._devtools_url:
+			generator._set_devtools_url()
+		session = CDPSocketClient(generator._devtools_url)
+		session.connect()
+		self.addCleanup(session.disconnect)
+		context, _error = session.send("Target.createBrowserContext", {"disposeOnDetach": True})
+		page = Page(session, context["browserContextId"], "body")
+		page.set_tab_url(get_host_url())
+		page.wait_for_navigate()
+		page.set_content('<script src="/files/test-utf8-script.js"></script><p>body</p>')
+		page.wait_for_set_content()
+
+		self.assertEqual(page.evaluate("window.mark")["result"]["value"], "é ▶")
+
 	def test_two_pdfs_started_together_both_render(self):
 		import threading
 

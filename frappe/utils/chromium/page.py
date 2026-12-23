@@ -452,9 +452,15 @@ class Page:
 			self.session.wait_for_event(event)
 			if not event[1].done() or event[1].cancelled():
 				raise RuntimeError("Timed out waiting for the page navigation request")
+			# Without a charset the stub's encoding is windows-1252, which the content set into it keeps,
+			# and its scripts and stylesheets take: a UTF-8 "é" in a site's .js reads as "Ã©".
 			self.send(
 				"Fetch.fulfillRequest",
-				{"requestId": event[1].result(), "responseCode": 200},
+				{
+					"requestId": event[1].result(),
+					"responseCode": 200,
+					"responseHeaders": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
+				},
 				return_future=True,
 			)
 			self.session.remove_listener("Fetch.requestPaused", event)
